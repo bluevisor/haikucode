@@ -105,6 +105,28 @@ fn attach_token(tok: &str) -> Option<&str> {
     (!p.is_empty()).then_some(p)
 }
 
+/// The text of an `@path` attachment: a regular file (symlinks followed, a
+/// FIFO or device refused instead of hanging the composer), its first 1 MB
+/// (the model sees 20 000 chars of it anyway). None for binary files.
+fn read_attachment(path: &std::path::Path, shown: &str) -> Option<String> {
+    use std::io::Read;
+    const CAP: usize = 1_000_000;
+    let (file, _) = crate::tools::open_regular(path, shown, true, "read").ok()?;
+    let mut buf = Vec::new();
+    file.take(CAP as u64).read_to_end(&mut buf).ok()?;
+    match String::from_utf8(buf) {
+        Ok(s) => Some(s),
+        // Cut mid-character at the cap: keep the text before it.
+        Err(e) if e.as_bytes().len() == CAP && e.utf8_error().valid_up_to() + 3 >= CAP => {
+            let n = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(n);
+            String::from_utf8(bytes).ok()
+        }
+        Err(_) => None,
+    }
+}
+
 /// Expand `@path` tokens into appended fenced file contents for the model.
 /// Image paths are skipped (handled by `extract_images`). Returns
 /// (text_to_send, attached_paths). Display text keeps the raw `@path`.
@@ -116,7 +138,7 @@ pub fn expand_attachments(text: &str) -> (String, Vec<String>) {
         if crate::tools::is_image_path(p) {
             continue;
         }
-        if let Ok(content) = std::fs::read_to_string(expand_user(p)) {
+        if let Some(content) = read_attachment(&expand_user(p), p) {
             let body = crate::api::truncate(&content, 20000);
             blocks.push_str(&format!("\n\n--- {p} ---\n```\n{body}\n```"));
             attached.push(p.to_string());
@@ -886,6 +908,34 @@ mod tests {
         let rows = question_lines(&long, 20, true);
         assert!(rows.last().unwrap().ends_with("..."));
         assert!(rows.iter().all(|r| r.chars().count() <= 20));
+    }
+
+    /// An `@path` naming a FIFO used to hang the composer in open(); a
+    /// regular file still attaches, and a huge one is read only up to the cap.
+    #[test]
+    #[cfg(unix)]
+    fn attachments_refuse_fifos_and_cap_the_read() {
+        let dir = std::env::temp_dir().join(format!("haikucode-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let f = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_attachment(&f, "pipe"));
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked on a FIFO"), None);
+        let big = dir.join("big.txt");
+        std::fs::write(&big, "é".repeat(600_000)).unwrap(); // 1.2 MB, two bytes a char
+        let text = read_attachment(&big, "big.txt").unwrap();
+        assert_eq!(text.len(), 1_000_000, "capped at a character boundary");
+        let (sent, attached) = expand_attachments(&format!("look @{}", big.display()));
+        assert_eq!(attached.len(), 1);
+        assert!(sent.contains("[truncated"), "the model still gets the truncated head");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
