@@ -7,6 +7,7 @@
 //! replaces the running one in place. The running copy keeps going; the next
 //! launch is the new version.
 
+use crate::platform::UpdateKind;
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -31,8 +32,7 @@ pub struct Release {
 /// The package architecture this build's release asset carries: `getarch`'s
 /// name, except that the 32-bit build (for the x86 secondary arch of
 /// x86_gcc2h Haiku) ships in an x86_gcc2 package, like HaikuPorts' `_x86` ones.
-#[cfg(target_os = "haiku")]
-fn arch() -> &'static str {
+fn haiku_arch() -> &'static str {
     match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86" => "x86_gcc2",
@@ -44,7 +44,6 @@ fn arch() -> &'static str {
 /// names its release tarball. The release workflow stamps it in at build time
 /// (`HAIKUCODE_ASSET`), since the 32-bit ARM builds (`linux-armv6`/`-armv7`)
 /// share a Rust arch; a local build of a 64-bit target works it out.
-#[cfg(not(target_os = "haiku"))]
 fn platform() -> Option<&'static str> {
     if let Some(p) = option_env!("HAIKUCODE_ASSET") {
         return Some(p);
@@ -60,10 +59,10 @@ fn platform() -> Option<&'static str> {
 
 /// The end of this build's release asset name.
 fn asset_suffix() -> Option<String> {
-    #[cfg(target_os = "haiku")]
-    return Some(format!("-{}.hpkg", arch()));
-    #[cfg(not(target_os = "haiku"))]
-    return platform().map(|p| format!("-{p}.tar.gz"));
+    match crate::platform::current().update {
+        UpdateKind::HaikuPackage => Some(format!("-{}.hpkg", haiku_arch())),
+        UpdateKind::Tarball => platform().map(|p| format!("-{p}.tar.gz")),
+    }
 }
 
 /// `0.1.10` > `0.1.9`; a leading `v` and any `-suffix` are ignored.
@@ -141,7 +140,7 @@ fn replaceable_exe() -> Result<PathBuf> {
         .and_then(|p| p.canonicalize())
         .context("can't locate the running haikucode")?;
     let s = exe.to_string_lossy();
-    if cfg!(target_os = "haiku") {
+    if crate::platform::current().update == UpdateKind::HaikuPackage {
         // A copy installed system-wide (pkgman/HaikuDepot) isn't ours to swap.
         if !exe.starts_with(home().join("config")) {
             bail!("this haikucode ({s}) isn't the ~/config package; update it with pkgman");
@@ -169,10 +168,9 @@ pub fn install(http: &ureq::Agent, rel: &Release, note: &dyn Fn(String)) -> Resu
     if &got != want {
         bail!("checksum mismatch for {} (got {got}, release says {want}); not installed", rel.asset_name);
     }
-    if cfg!(target_os = "haiku") {
-        install_package(rel, &bytes)
-    } else {
-        install_binary(rel, &bytes, &exe)
+    match crate::platform::current().update {
+        UpdateKind::HaikuPackage => install_package(rel, &bytes),
+        UpdateKind::Tarball => install_binary(rel, &bytes, &exe),
     }
 }
 

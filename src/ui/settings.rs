@@ -49,7 +49,7 @@ impl App {
             match key.code {
                 KeyCode::Enter => {
                     self.mode = Mode::Settings { cursor: cur, edit: None };
-                    self.commit_setting(SETTING_ROWS[cur], buf, h);
+                    self.commit_setting(SettingRow::at(cur), buf, h);
                 }
                 KeyCode::Esc => self.mode = Mode::Settings { cursor: cur, edit: None },
                 KeyCode::Char('u') if ctrl => {
@@ -67,7 +67,7 @@ impl App {
             }
             return;
         }
-        let n = SETTING_ROWS.len();
+        let n = SettingRow::ALL.len();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.mode = Mode::Settings { cursor: (cur + n - 1) % n, edit: None };
@@ -88,8 +88,8 @@ impl App {
     pub(super) fn activate_setting(&mut self, cur: usize, dir: i32, h: &Handles) {
         let cycle = |i: usize, n: usize| ((i as i32 + dir).rem_euclid(n as i32)) as usize;
         let edit_with = |s: String| Mode::Settings { cursor: cur, edit: Some(s) };
-        match SETTING_ROWS[cur] {
-            0 => {
+        match SettingRow::at(cur) {
+            SettingRow::Provider => {
                 // The presets, then the user's own providers.
                 let choices = self.settings.provider_choices();
                 let i = choices
@@ -100,26 +100,26 @@ impl App {
                 let (p, b, m) = choices[i].clone();
                 self.switch_provider(p, b, m, h);
             }
-            1 => self.mode = edit_with(self.settings.base_url.clone()),
-            2 => self.mode = edit_with(self.settings.model.clone()),
-            3 => self.mode = edit_with(String::new()),
-            4 => {
+            SettingRow::BaseUrl => self.mode = edit_with(self.settings.base_url.clone()),
+            SettingRow::Model => self.mode = edit_with(self.settings.model.clone()),
+            SettingRow::ApiKey => self.mode = edit_with(String::new()),
+            SettingRow::SignIn => {
                 // Sign-in has steps (a key, a browser login, then the
                 // model): run the /provider wizard's for this provider.
                 let p = self.settings.provider.clone();
                 self.setup_provider(&p);
             }
-            5 => {
+            SettingRow::Reasoning => {
                 let levels = crate::config::Reasoning::ALL;
                 let i = levels.iter().position(|l| *l == self.settings.reasoning).unwrap_or(0);
                 self.set_reasoning(levels[cycle(i, levels.len())], h);
             }
-            6 => {
+            SettingRow::Permissions => {
                 let next = if dir >= 0 { (self.perm() + 1) % 3 } else { (self.perm() + 2) % 3 };
                 self.set_perm(next, h);
             }
-            7 => self.patch(ConfigPatch::AutoCommit(!self.settings.auto_commit), h),
-            8 => {
+            SettingRow::AutoCommit => self.patch(ConfigPatch::AutoCommit(!self.settings.auto_commit), h),
+            SettingRow::Theme => {
                 let i = THEMES
                     .iter()
                     .position(|t| *t == self.settings.theme)
@@ -128,12 +128,12 @@ impl App {
                 self.set_palette(palette_by_name(THEMES[i]));
                 self.patch(ConfigPatch::Theme(THEMES[i].to_string()), h);
             }
-            9 => self.mode = edit_with(self.ctx_limit.to_string()),
-            10 => self.mode = edit_with(setting_max_tool_calls(self.settings.max_tool_calls.map_or(0, |n| n.get()))),
+            SettingRow::ContextWindow => self.mode = edit_with(self.ctx_limit.to_string()),
+            SettingRow::MaxToolCalls => self.mode = edit_with(setting_max_tool_calls(self.settings.max_tool_calls.map_or(0, |n| n.get()))),
             // A pick-list, USD first. The currency belongs to the active
             // provider's price list: cycling it relabels the cost, it doesn't
             // convert, and it patches that provider's list (not a global one).
-            11 => {
+            SettingRow::PriceCurrency => {
                 // No price list (a custom server): the cost is hidden, and
                 // there's nothing whose currency could be relabeled.
                 if self.settings.effective_price_list().is_none() {
@@ -144,26 +144,24 @@ impl App {
                 let code = money::cycle_code(&self.settings.price_currency(), dir);
                 self.patch(ConfigPatch::PriceCurrency(code), h);
             }
-            _ => {}
         }
     }
 
-    /// Commit a text edit from the `/config` panel. `row` indexes
-    /// `SETTING_LABELS` (not the cursor position).
-    pub(super) fn commit_setting(&mut self, row: usize, val: String, h: &Handles) {
+    /// Commit a text edit from the `/config` panel's `row`.
+    pub(super) fn commit_setting(&mut self, row: SettingRow, val: String, h: &Handles) {
         let val = val.trim().to_string();
         match row {
-            1 => {
+            SettingRow::BaseUrl => {
                 if !val.is_empty() {
                     self.patch(ConfigPatch::BaseUrl(val.trim_end_matches('/').to_string()), h);
                 }
             }
-            2 => {
+            SettingRow::Model => {
                 if !val.is_empty() {
                     self.patch(ConfigPatch::Model(val), h);
                 }
             }
-            3 => {
+            SettingRow::ApiKey => {
                 // Enter on an empty field used to save an empty key, wiping the
                 // saved one; every later launch then fell into the setup wizard.
                 if val.is_empty() {
@@ -172,7 +170,7 @@ impl App {
                 }
                 self.patch(ConfigPatch::ApiKey(val), h);
             }
-            9 => {
+            SettingRow::ContextWindow => {
                 let Some(v) = context_window_setting(&val) else {
                     self.push(Kind::ErrorK, format!("context window must be a number of tokens or auto; kept {}", self.ctx_limit));
                     return;
@@ -180,7 +178,7 @@ impl App {
                 // The worker announces the window now in effect (ContextLimit).
                 self.patch(ConfigPatch::ContextWindow(v), h);
             }
-            10 => {
+            SettingRow::MaxToolCalls => {
                 // A typo used to parse as 0, which silently meant "auto".
                 let Some(v) = max_tool_calls_setting(&val) else {
                     let kept = setting_max_tool_calls(self.settings.max_tool_calls.map_or(0, |n| n.get()));
@@ -189,7 +187,14 @@ impl App {
                 };
                 self.patch(ConfigPatch::MaxToolCalls(v), h);
             }
-            _ => {}
+            // Cycled or wizard rows never open the edit buffer.
+            SettingRow::Provider
+            | SettingRow::SignIn
+            | SettingRow::Reasoning
+            | SettingRow::Permissions
+            | SettingRow::AutoCommit
+            | SettingRow::Theme
+            | SettingRow::PriceCurrency => {}
         }
     }
 
@@ -435,13 +440,13 @@ impl App {
     }
 
     /// Display value for one `/config` row.
-    pub(super) fn setting_value(&self, row: usize) -> String {
+    pub(super) fn setting_value(&self, row: SettingRow) -> String {
         let s = &self.settings;
         match row {
-            0 => s.provider.clone(),
-            1 => s.base_url.clone(),
-            2 => s.model.clone(),
-            3 => {
+            SettingRow::Provider => s.provider.clone(),
+            SettingRow::BaseUrl => s.base_url.clone(),
+            SettingRow::Model => s.model.clone(),
+            SettingRow::ApiKey => {
                 if s.api_key.is_empty() {
                     "(not set)".to_string()
                 } else {
@@ -461,7 +466,7 @@ impl App {
                     }
                 }
             }
-            4 => {
+            SettingRow::SignIn => {
                 let how = crate::config::method_short(&s.provider, s.auth());
                 let more = if crate::config::auth_methods(&s.provider).len() > 1 { " (Enter to change)" } else { "" };
                 if s.has_credentials() {
@@ -470,13 +475,14 @@ impl App {
                     format!("{how} — not set up (Enter to set up)")
                 }
             }
-            5 => s.reasoning.to_string(),
-            6 => perm_name(self.perm()).to_string(),
-            7 => if s.auto_commit { "on".into() } else { "off".into() },
-            8 => s.theme.clone(),
-            9 => self.ctx_limit.to_string(), // the window in effect (pinned, detected or table)
-            10 => setting_max_tool_calls(s.max_tool_calls.map_or(0, |n| n.get())),
-            11 => {
+            SettingRow::Reasoning => s.reasoning.to_string(),
+            SettingRow::Permissions => perm_name(self.perm()).to_string(),
+            SettingRow::AutoCommit => if s.auto_commit { "on".into() } else { "off".into() },
+            SettingRow::Theme => s.theme.clone(),
+            // The window in effect (pinned, detected or table).
+            SettingRow::ContextWindow => self.ctx_limit.to_string(),
+            SettingRow::MaxToolCalls => setting_max_tool_calls(s.max_tool_calls.map_or(0, |n| n.get())),
+            SettingRow::PriceCurrency => {
                 // Cycled off USD while the active provider still runs the
                 // built-in (USD-quoted) list: the prices are relabeled, not
                 // converted, so say where the real ones go.
@@ -489,7 +495,6 @@ impl App {
                     currency
                 }
             }
-            _ => String::new(),
         }
     }
 }

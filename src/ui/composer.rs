@@ -1,4 +1,5 @@
 use super::*;
+use super::keys::EditOp;
 
 impl App {
     pub fn on_paste(&mut self, s: String) {
@@ -90,7 +91,7 @@ impl App {
             c
         } else if c.is_control() {
             return;
-        } else if self.single_width && unicode_width::UnicodeWidthChar::width(c) != Some(1) {
+        } else if self.term.single_width && unicode_width::UnicodeWidthChar::width(c) != Some(1) {
             // The framebuffer console draws every glyph in one cell; a wide
             // char here would desync the grid exactly like it would in the
             // transcript (see clean_text), so it gets the same placeholder.
@@ -109,7 +110,7 @@ impl App {
         match c {
             '\t' => TAB_W,
             '\n' => 0,
-            _ if self.single_width => 1,
+            _ if self.term.single_width => 1,
             _ => unicode_width::UnicodeWidthChar::width(c).unwrap_or(0),
         }
     }
@@ -260,36 +261,27 @@ impl App {
         (start, end)
     }
 
-    /// Enter with a newline intent: Shift/Alt+Enter, or Enter right after a
-    /// trailing backslash (which the newline replaces) — the spelling that
-    /// works on the Pi's framebuffer console, where Shift+Enter is plain Enter.
-    pub(super) fn enter_inserts_newline(&mut self, key: &KeyEvent) -> bool {
-        if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
-            // The key asked for a row; a word is never split in two, so inside
-            // one it is a no-op (still handled — Enter must not send).
-            self.insert_newline();
-            return true;
+    /// Enter right after a trailing backslash: the backslash becomes the
+    /// break. The word test is the one at the backslash: mid-word nothing
+    /// happens at all (and the backslash stays — it isn't swallowed for
+    /// nothing), but Enter is still spent and doesn't send.
+    fn backslash_newline(&mut self) {
+        if self.cursor == 0 || self.input.chars().nth(self.cursor - 1) != Some('\\') {
+            return;
         }
-        if self.cursor > 0 && self.input.chars().nth(self.cursor - 1) == Some('\\') {
-            // The backslash is replaced by the break, so the word test is the
-            // one at the backslash: mid-word nothing happens at all (and the
-            // backslash stays — it isn't swallowed for nothing).
-            if self.splits_word_over(self.cursor - 1) {
-                return true;
-            }
-            self.cursor -= 1;
-            let pos = self.byte_at(self.cursor);
-            self.input.remove(pos);
-            self.insert_char('\n');
-            return true;
+        if self.splits_word_over(self.cursor - 1) {
+            return;
         }
-        false
+        self.cursor -= 1;
+        let pos = self.byte_at(self.cursor);
+        self.input.remove(pos);
+        self.insert_char('\n');
     }
 
     /// Break the line at the cursor — unless that would cut a word in half
     /// (`fo|o`, `src/ma|in.rs`), which is how a prompt ends up as two lines
     /// with half a word on each.
-    pub(super) fn insert_newline(&mut self) {
+    fn insert_newline(&mut self) {
         if !self.splits_word(self.cursor) {
             self.insert_char('\n');
         }
@@ -323,10 +315,11 @@ impl App {
         if self.mode == Mode::Idle && self.input.starts_with('/') && !self.input.contains(char::is_whitespace) {
             let mut scored: Vec<_> = SLASH_COMMANDS
                 .iter()
-                .chain(self.custom_palette.iter())
-                .chain(self.mcp_palette.iter())
+                .map(|&(cmd, _, desc)| (cmd, desc))
+                .chain(self.custom_palette.iter().copied())
+                .chain(self.mcp_palette.iter().copied())
                 .filter(|(cmd, _)| cmd.starts_with(&self.input))
-                .map(|&(cmd, desc)| {
+                .map(|(cmd, desc)| {
                     let count = self.cmd_uses.get(cmd).copied().unwrap_or(0);
                     (cmd, desc, count)
                 })
@@ -370,99 +363,55 @@ impl App {
         self.input.chars().count()
     }
 
-    /// Readline / Emacs line editing in the composer: the shortcuts anyone who
-    /// has spent time in a shell or Emacs reaches for. Returns true when the
-    /// key was consumed.
-    ///
-    /// Ctrl+A/E jump to the start/end of the line, Ctrl+B/F move a char,
-    /// Ctrl+K/U kill to the end/start of the line, Ctrl+W (and Alt+Backspace)
-    /// kill the word before the cursor, Alt+D the word after it, Ctrl+Y yanks
-    /// the last kill back, Ctrl+H is a backspace, Alt+B/F move by word, and
-    /// Ctrl+D deletes the char under the cursor when the line isn't empty
-    /// (an empty line still arms/quits, as a bare shell prompt does).
-    ///
-    /// The app's own Ctrl bindings are matched before this and win: Ctrl+C/D
-    /// (quit — handled by the caller), Ctrl+J (newline), Ctrl+L (repaint),
-    /// Ctrl+P (permissions), Ctrl+T (brief) and Ctrl+V (paste image).
-    ///
-    /// Where the keys go on the way in — the audit behind picking them, checked
-    /// against Haiku's Terminal (src/apps/terminal in the Haiku tree), macOS and
-    /// Linux:
-    /// - Ctrl+letter is a plain 0x01..0x1a byte, and Haiku's Terminal writes
-    ///   every key it doesn't specially handle straight through
-    ///   (TermViewStates::DefaultState::KeyDown), so it works there too. The
-    ///   exceptions are Ctrl+H (0x08), Ctrl+I (0x09) and Ctrl+M (0x0d), which
-    ///   *are* Backspace, Tab and Enter on the wire — crossterm reports 0x08 as
-    ///   Ctrl+H, so it is a usable alias here, but it is never the only binding
-    ///   for an action. Ctrl+S/Ctrl+Q are avoided: XOFF/XON on a Linux console
-    ///   freeze the output. Ctrl+J reaches us as 0x0a, which crossterm maps to
-    ///   Ctrl+J in raw mode (it is only Enter outside raw mode).
-    /// - Alt+letter is the fragile class. On Haiku it is B_COMMAND_KEY, i.e.
-    ///   Terminal's *menu* accelerator — Alt+A/C/F/G/L/P/Q/T/V/W are Select all,
-    ///   Copy, Find, Find next, Clear all, Print, Quit, New tab, Paste, Close —
-    ///   and the menu wins over the view, so Alt+F (next word) can never reach
-    ///   us there. It also arrives as ESC+letter only when Terminal's
-    ///   Settings → "Use Option as Meta key" is on (macOS needs its Option-as-Meta
-    ///   equivalent); otherwise it is not reported as a modified key at all.
-    ///   Hence no action is Alt-only: Ctrl+W/Alt+Backspace (back a word),
-    ///   Alt+B/F and Ctrl+←/→ (by word, and Haiku's Terminal encodes
-    ///   modifiers on the arrows as xterm `ESC[1;<mod><letter>`), Ctrl+Y.
-    /// - Haiku's Terminal strips modifiers from Backspace and Delete
-    ///   (B_BACKSPACE/B_DELETE are rewritten without `mod`), so Ctrl+Backspace
-    ///   and Ctrl+Delete degrade to a plain char delete there (checked live in
-    ///   the UTM VM). Alt+Backspace still deletes a word with "Use Option as
-    ///   Meta key" off; Alt+D needs the meta option. Ctrl+W, Alt+Backspace and
-    ///   Ctrl+←/→ are the Haiku-safe spellings. It also keeps Ctrl+Shift+↑/↓ and
-    ///   Shift+PgUp/PgDn for scrolling itself.
-    /// - A multiplexer eats one of them: tmux's default prefix is Ctrl+B and
-    ///   GNU screen's is Ctrl+A (a popular tmux setting too). Those two reach
-    ///   the app only as the prefix; Ctrl+A-in-tmux users get Ctrl+E/Home and
-    ///   the arrows (which is why the arrow motions stay bound).
-    /// - Ctrl+P is *not* readline's history-back here: it cycles permission
-    ///   modes because the Pi's console can't report Shift+Tab. Ctrl+N is left
-    ///   alone so history isn't half-bound; ↑/↓ do that.
-    pub(super) fn on_key_readline(&mut self, key: KeyEvent) -> bool {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        // Ctrl+<letter> arrives as Char with CONTROL under both legacy and the
-        // Kitty protocol; Alt+<letter> as Char with ALT, which used to fall
-        // through and type the bare letter.
-        match key.code {
-            KeyCode::Char('a') if ctrl => self.cursor = self.line_bounds().0,
-            KeyCode::Char('e') if ctrl => self.cursor = self.line_bounds().1,
-            KeyCode::Char('b') if ctrl => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Char('f') if ctrl => self.cursor = (self.cursor + 1).min(self.char_len()),
-            KeyCode::Char('b') if alt => self.cursor = self.prev_word(),
-            KeyCode::Char('f') if alt => self.cursor = self.next_word(),
-            KeyCode::Char('h') if ctrl => self.on_key_edit(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
-            KeyCode::Char('d') if ctrl => self.delete_forward(),
-            KeyCode::Char('d') if alt => {
-                let end = self.next_word();
-                self.kill(self.cursor, end);
+    /// Apply one composer edit (`key_action` picked it; busy and idle share
+    /// every one). Kills go through the kill ring, so a kill that was one
+    /// word too many comes back with Ctrl+Y.
+    pub(super) fn apply_edit(&mut self, op: EditOp) {
+        match op {
+            EditOp::Insert(c) => self.insert_char(c),
+            // The key asked for a row; a word is never split in two, so
+            // inside one it is a no-op (still handled — Enter must not send).
+            EditOp::Newline => self.insert_newline(),
+            EditOp::BackslashNewline => self.backslash_newline(),
+            EditOp::CharLeft => self.cursor = self.cursor.saturating_sub(1),
+            EditOp::CharRight => self.cursor = (self.cursor + 1).min(self.char_len()),
+            EditOp::WordLeft => self.cursor = self.prev_word(),
+            EditOp::WordRight => self.cursor = self.next_word(),
+            EditOp::LineStart => self.cursor = self.line_bounds().0,
+            EditOp::LineEnd => self.cursor = self.line_bounds().1,
+            EditOp::Backspace => {
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    let pos = self.byte_at(self.cursor);
+                    self.input.remove(pos);
+                }
             }
-            KeyCode::Char('k') if ctrl => {
-                let end = self.line_bounds().1;
-                self.kill(self.cursor, end);
-            }
-            KeyCode::Char('u') if ctrl => {
-                let start = self.line_bounds().0;
-                self.kill(start, self.cursor);
-            }
-            KeyCode::Char('w') if ctrl => {
+            EditOp::Delete => self.delete_forward(),
+            EditOp::KillWordBack => {
                 let start = self.prev_word();
                 self.kill(start, self.cursor);
             }
-            KeyCode::Char('y') if ctrl => {
+            EditOp::KillWordForward => {
+                let end = self.next_word();
+                self.kill(self.cursor, end);
+            }
+            EditOp::KillToLineEnd => {
+                let end = self.line_bounds().1;
+                self.kill(self.cursor, end);
+            }
+            EditOp::KillToLineStart => {
+                let start = self.line_bounds().0;
+                self.kill(start, self.cursor);
+            }
+            EditOp::Yank => {
                 let ring = self.kill_ring.clone();
                 for c in ring.chars() {
                     self.insert_char(c);
                 }
             }
-            _ => return false,
         }
         // Any edit invalidates the `/` palette highlight (as typing does).
         self.suggest_idx = 0;
-        true
     }
 
     /// Cut chars `from..to` out of the composer into the kill ring.
@@ -476,49 +425,14 @@ impl App {
         self.cursor = from;
     }
 
-    /// Delete the char under the cursor (Ctrl+D, readline's delete-char), or
-    /// the newline that ends the line so two lines join.
-    pub(super) fn delete_forward(&mut self) {
+    /// Delete the char under the cursor (Delete, Ctrl+D), or the newline that
+    /// ends the line so two lines join.
+    fn delete_forward(&mut self) {
         if self.cursor >= self.char_len() {
             return;
         }
         let pos = self.byte_at(self.cursor);
         self.input.remove(pos);
-    }
-
-    /// Backspace / Delete, with the word-deleting modifiers: Alt+Backspace and
-    /// Alt+Delete (what macOS and most terminals send), plus Ctrl+Backspace
-    /// and Ctrl+Delete for the platforms where Alt is not the app's to take —
-    /// on Haiku Alt is the menu accelerator key, so Ctrl is the reliable
-    /// modifier there (though its Terminal strips modifiers from Backspace and
-    /// Delete, so Ctrl+W / Alt+Backspace are the Haiku spellings). All of them go through the kill ring, so a kill that was
-    /// one word too many comes back with Ctrl+Y.
-    pub(super) fn on_key_edit(&mut self, key: KeyEvent) {
-        let word = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Backspace => {
-                if word {
-                    let start = self.prev_word();
-                    self.kill(start, self.cursor);
-                } else if self.cursor > 0 {
-                    self.cursor -= 1;
-                    let pos = self.byte_at(self.cursor);
-                    self.input.remove(pos);
-                }
-            }
-            KeyCode::Delete => {
-                if word {
-                    let end = self.next_word();
-                    self.kill(self.cursor, end);
-                } else {
-                    let pos = self.byte_at(self.cursor);
-                    if pos < self.input.len() {
-                        self.input.remove(pos);
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 
     pub(super) fn prev_word(&self) -> usize {

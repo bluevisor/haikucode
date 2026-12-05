@@ -15,7 +15,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(not(target_os = "macos"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,6 +35,16 @@ pub struct Sandbox {
 pub struct Guard {
     #[cfg(target_os = "linux")]
     _ruleset: Option<std::os::fd::OwnedFd>,
+}
+
+impl Guard {
+    /// Nothing to keep alive (no Landlock ruleset).
+    fn none() -> Guard {
+        Guard {
+            #[cfg(target_os = "linux")]
+            _ruleset: None,
+        }
+    }
 }
 
 impl Sandbox {
@@ -91,36 +100,38 @@ impl Sandbox {
     /// `sh -c command`, confined. On Linux without Landlock the command is
     /// returned unconfined with a one-time warning in the second slot.
     pub fn shell(&self, command: &str) -> (Command, Guard, Option<String>) {
-        #[cfg(target_os = "macos")]
-        {
-            let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(self.macos_profile()).arg("sh").arg("-c").arg(command);
-            (c, Guard {}, None)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let mut c = Command::new("sh");
-            c.arg("-c").arg(command);
-            match landlock::ruleset(&self.writable, self.network) {
-                Ok(fd) => {
-                    landlock::restrict_child(&mut c, &fd);
-                    (c, Guard { _ruleset: Some(fd) }, None)
-                }
-                Err(why) => (c, Guard { _ruleset: None }, warn_once(&why)),
+        use crate::platform::SandboxBackend;
+        // The backend is the platform table's row; only Landlock needs a cfg,
+        // since its syscalls exist only on Linux.
+        match crate::platform::current().sandbox {
+            SandboxBackend::SandboxExec => {
+                let mut c = Command::new("/usr/bin/sandbox-exec");
+                c.arg("-p").arg(self.macos_profile()).arg("sh").arg("-c").arg(command);
+                (c, Guard::none(), None)
             }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let mut c = Command::new("sh");
-            c.arg("-c").arg(command);
-            (c, Guard {}, warn_once("no sandbox on this OS"))
+            #[cfg(target_os = "linux")]
+            SandboxBackend::Landlock => {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(command);
+                match landlock::ruleset(&self.writable, self.network) {
+                    Ok(fd) => {
+                        landlock::restrict_child(&mut c, &fd);
+                        (c, Guard { _ruleset: Some(fd) }, None)
+                    }
+                    Err(why) => (c, Guard::none(), warn_once(&why)),
+                }
+            }
+            _ => {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(command);
+                (c, Guard::none(), warn_once("no sandbox on this OS"))
+            }
         }
     }
 
     /// The `sandbox-exec` (SBPL) profile: everything allowed but file writes
     /// outside `writable` (and the device files every shell needs), plus IP
     /// networking when `network` is off.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn macos_profile(&self) -> String {
         let q = |p: &Path| p.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
         let mut s = String::from(
@@ -175,13 +186,11 @@ impl Sandbox {
     }
 }
 
-/// The temp dirs every toolchain writes to.
+/// The temp dirs every toolchain writes to: the process's own, plus the
+/// platform table's (`PlatformCaps::temp_dirs`).
 fn temp_dirs() -> Vec<PathBuf> {
-    let mut v = vec![std::env::temp_dir(), PathBuf::from("/tmp")];
-    if cfg!(target_os = "linux") {
-        v.push(PathBuf::from("/var/tmp"));
-        v.push(PathBuf::from("/dev/shm"));
-    }
+    let mut v = vec![std::env::temp_dir()];
+    v.extend(crate::platform::current().temp_dirs.iter().map(PathBuf::from));
     v
 }
 
@@ -191,7 +200,6 @@ fn repo_root(dir: &Path) -> Option<PathBuf> {
 }
 
 /// A warning the first time the sandbox can't be applied, then silence.
-#[cfg(not(target_os = "macos"))]
 fn warn_once(why: &str) -> Option<String> {
     static WARNED: AtomicBool = AtomicBool::new(false);
     (!WARNED.swap(true, Ordering::Relaxed))

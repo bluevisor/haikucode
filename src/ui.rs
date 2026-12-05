@@ -25,7 +25,7 @@ mod types;
 pub use banner::banner_ansi;
 pub use helpers::{expand_attachments, extract_images, term_width};
 pub use palette::{is_theme_name, THEMES};
-pub use types::{detect_ascii, UiConfig};
+pub use types::{TermCaps, UiConfig};
 
 use crate::agent::{ApprovalResponse, Handles, UiEvent, WorkerCmd};
 use crate::config::{Config, ConfigPatch, PROVIDERS};
@@ -54,9 +54,9 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use std::collections::HashMap;
 use types::{
-    caps_char, ctrl_c_or_d, is_16color_terminal, picker_step_for_key, BannerColor, CursorKind,
+    caps_char, picker_step_for_key, BannerColor, CursorKind,
     Glyphs, Kind, Mode, PickAction, Picker, ProviderDraft, ProviderStep, TLine, DOUBLE_PRESS_TIMEOUT, GLYPHS_A, GLYPHS_U,
-    MAX_SUGGEST, MAX_TRANSCRIPT, PICKER_VISIBLE, SETTING_LABELS, SETTING_ROWS, SLASH_COMMANDS, SPIN_A, SPIN_U,
+    MAX_SUGGEST, MAX_TRANSCRIPT, PICKER_VISIBLE, SettingRow, SLASH_COMMANDS, SPIN_A, SPIN_U,
 };
 
 /// The current working directory as a display string, with `$HOME` collapsed to
@@ -170,13 +170,8 @@ pub struct App {
     wiz_input: String,
     wiz_cursor: usize,
     q_reply: Option<std::sync::mpsc::Sender<Option<String>>>,
-    follow: bool,
-    /// True while the view is pinned above the live end: shows the scroll
-    /// affordance in the status bar.
-    scrolled_up: bool,
-    /// Output arrived while the view was pinned, so the status bar hint can say
-    /// "↓ new" instead of the neutral "↓ end".
-    new_below: bool,
+    /// Following the live end, or pinned where the user scrolled to.
+    view: View,
     scroll: usize,
     max_top: usize,
     view_h: usize,
@@ -224,10 +219,11 @@ pub struct App {
     /// Set by Ctrl+L; makes the event loop clear the backend before the next
     /// draw, forcing a full repaint (recovers from any screen desync).
     force_clear: bool,
-    /// Terminal draws every glyph in one cell (ASCII mode, or the Linux
-    /// framebuffer console) — wide chars must be replaced before rendering.
-    single_width: bool,
+    /// What the terminal can display, detected once (see `TermCaps`).
+    term: TermCaps,
     glyphs: Glyphs,
+    /// `term.ascii`, fixed at construction: kept as a field only because
+    /// ui/provider.rs (owned elsewhere for now) reads it by that name.
     ascii: bool,
     palette: Palette,
     /// Cached rendered lines for the static (non-`live`) transcript. Rebuilding
@@ -241,7 +237,7 @@ pub struct App {
     /// (show_thinking, awaiting approval) the cache was built for.
     disp_cache_view: (bool, bool),
     /// Bumped on every transcript-content or palette change to invalidate
-    /// `disp_cache`. (`single_width`/`glyphs` are fixed at construction.)
+    /// `disp_cache`. (`term`/`glyphs` are fixed at construction.)
     tver: u64,
     // Claude-style status data:
     perm: std::sync::Arc<std::sync::atomic::AtomicU8>,
@@ -282,6 +278,18 @@ pub struct App {
     /// turns even while nothing else changes; checked at most once a second.
     clock_min: i32,
     clock_checked: Option<Instant>,
+}
+
+/// Where the transcript view sits. "Scrolled up" used to be its own flag
+/// beside `follow`, always its negation; one enum can't disagree with itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum View {
+    /// Glued to the live end: new output scrolls into view.
+    Follow,
+    /// Pinned above the live end (the status bar shows the way back down);
+    /// `new_below` once output arrived since, so the hint says "↓ new"
+    /// instead of the neutral "↓ end".
+    Pinned { new_below: bool },
 }
 
 /// Lines moved per arrow key / wheel notch. PgUp/PgDn move a full viewport.
@@ -367,9 +375,9 @@ fn needs_sep(prev: Kind, next: Kind) -> bool {
 /// cell keeps whatever color was last in effect. So those terminals get the
 /// theme with every shade snapped to the nearest ANSI color (see
 /// `palette::for_16color`); a 256-color or truecolor terminal is left alone.
-fn palette_for(theme: &str) -> Palette {
+fn palette_for(theme: &str, colors16: bool) -> Palette {
     let p = palette_by_name(theme);
-    if is_16color_terminal() {
+    if colors16 {
         palette::for_16color(p)
     } else {
         p
@@ -407,9 +415,7 @@ impl App {
             wiz_input: String::new(),
             wiz_cursor: 0,
             q_reply: None,
-            follow: true,
-            scrolled_up: false,
-            new_below: false,
+            view: View::Follow,
             scroll: 0,
             max_top: 0,
             view_h: 0,
@@ -431,11 +437,10 @@ impl App {
             kill_ring: String::new(),
             cmd_uses: HashMap::new(),
             force_clear: false,
-            single_width: cfg.ascii
-                || matches!(std::env::var("TERM").as_deref(), Ok("linux")),
-            glyphs: if cfg.ascii { GLYPHS_A } else { GLYPHS_U },
-            ascii: cfg.ascii,
-            palette: palette_for(&cfg.settings.theme),
+            term: cfg.term,
+            glyphs: if cfg.term.ascii { GLYPHS_A } else { GLYPHS_U },
+            ascii: cfg.term.ascii,
+            palette: palette_for(&cfg.settings.theme, cfg.term.colors16),
             disp_cache: Vec::new(),
             disp_cache_width: usize::MAX,
             disp_cache_tver: u64::MAX,
@@ -542,7 +547,7 @@ impl App {
     /// Adapt a palette to what this terminal can actually display, so a theme
     /// switch on the Pi's console doesn't reintroduce colors it can't show.
     fn terminal_safe(&self, p: Palette) -> Palette {
-        if is_16color_terminal() {
+        if self.term.colors16 {
             palette::for_16color(p)
         } else {
             p
@@ -555,11 +560,9 @@ impl App {
             let excess = self.transcript.len() - MAX_TRANSCRIPT;
             self.transcript.drain(0..excess);
         }
-        if self.follow {
-            self.scroll = self.max_top;
-        } else {
-            self.scrolled_up = true;
-            self.new_below = true;
+        match &mut self.view {
+            View::Follow => self.scroll = self.max_top,
+            View::Pinned { new_below } => *new_below = true,
         }
     }
 
@@ -683,27 +686,21 @@ pub fn run<B: ratatui::backend::Backend>(
     Ok(())
 }
 
-/// Capture wheel events by default in every terminal, including Warp, so the
-/// terminal cannot translate them into Up/Down keys that navigate input history.
-/// Explicit HAIKUCODE_MOUSE=0/false/off/no opts out of application mouse handling.
-pub fn want_mouse_capture(_term_program: &str, override_env: Option<&str>) -> bool {
-    match override_env.map(str::to_ascii_lowercase).as_deref() {
-        Some("1") | Some("true") | Some("on") | Some("yes") => true,
-        Some("0") | Some("false") | Some("off") | Some("no") => false,
-        _ => true,
-    }
+/// The glyph mode alone, for the `--banner` preview (the TUI keeps the
+/// whole `TermCaps`).
+pub fn detect_ascii() -> bool {
+    TermCaps::detect().ascii
 }
 
 /// Enter alt-screen + raw mode with bracketed paste; returns a ready Terminal.
-pub fn setup_terminal() -> std::io::Result<Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>>
-{
+/// Records in `caps` whether the terminal speaks the Kitty keyboard protocol
+/// (only a probe can tell).
+pub fn setup_terminal(
+    caps: &mut TermCaps,
+) -> std::io::Result<Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>> {
     let mut term = ratatui::init();
     let _ = execute!(std::io::stdout(), event::EnableBracketedPaste);
-    let mouse = want_mouse_capture(
-        &std::env::var("TERM_PROGRAM").unwrap_or_default(),
-        std::env::var("HAIKUCODE_MOUSE").ok().as_deref(),
-    );
-    if mouse {
+    if caps.mouse {
         let _ = execute!(std::io::stdout(), event::EnableMouseCapture);
     }
     // Ask the terminal to report modified keys unambiguously (Kitty keyboard
@@ -713,10 +710,8 @@ pub fn setup_terminal() -> std::io::Result<Terminal<ratatui::backend::CrosstermB
     // it arrives as Alt+Backspace (and Option+Delete as Alt+Delete), which the
     // composer already turns into word-delete. Terminals that don't support it
     // ignore the push, so this is safe everywhere.
-    if matches!(
-        ratatui::crossterm::terminal::supports_keyboard_enhancement(),
-        Ok(true)
-    ) {
+    caps.kitty_keys = matches!(ratatui::crossterm::terminal::supports_keyboard_enhancement(), Ok(true));
+    if caps.kitty_keys {
         let _ = execute!(
             std::io::stdout(),
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::all())
@@ -726,14 +721,16 @@ pub fn setup_terminal() -> std::io::Result<Terminal<ratatui::backend::CrosstermB
     Ok(term)
 }
 
-pub fn restore_terminal(console: bool) {
+/// Leave the alt screen and raw mode; `clear` (`TermCaps::clear_on_exit`)
+/// also wipes the screen for a console without a reliable alternate screen.
+pub fn restore_terminal(clear: bool) {
     use ratatui::crossterm::cursor::MoveTo;
     use ratatui::crossterm::terminal::{Clear, ClearType};
     let mut out = std::io::stdout();
     let _ = execute!(out, PopKeyboardEnhancementFlags);
     let _ = execute!(out, event::DisableMouseCapture, event::DisableBracketedPaste);
     ratatui::restore();
-    if console {
+    if clear {
         let _ = execute!(out, Clear(ClearType::All), MoveTo(0, 0));
     }
 }

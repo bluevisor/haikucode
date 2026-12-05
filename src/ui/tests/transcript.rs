@@ -75,7 +75,8 @@ fn a_16color_terminal_gets_a_palette_with_no_rgb_left_in_it() {
         }
         assert_eq!(safe.user_bg, Color::DarkGray, "{theme}: band stays visible");
         // A truecolor terminal is left completely alone.
-        let full = palette_for(theme);
+        assert_eq!(palette_for(theme, true).assistant, safe.assistant, "{theme}: the TUI snaps on 16 colors");
+        let full = palette_for(theme, false);
         assert_eq!(full.assistant, palette_by_name(theme).assistant);
     }
     // The Rainbow theme's near-white still reads as a bright color, and the

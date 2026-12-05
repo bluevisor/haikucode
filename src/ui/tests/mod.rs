@@ -1,9 +1,10 @@
 use super::helpers::clean_text;
 use super::palette::palette_by_name;
+use super::types::want_mouse_capture;
 use super::{
-    echo_excerpt, palette_for, want_mouse_capture, App, ConfigPatch, Handles, KeyCode, KeyEvent,
+    echo_excerpt, palette_for, App, ConfigPatch, Handles, KeyCode, KeyEvent,
     KeyModifiers, Mode, ProviderDraft, ProviderStep, MouseAction, MouseButton, MouseEventKind, SelectKind, ECHO_LINES,
-    TAB_W, THEMES, UiConfig, UiEvent, WorkerCmd,
+    SettingRow, TAB_W, THEMES, UiConfig, UiEvent, View, WorkerCmd,
 };
 
 mod transcript;
@@ -58,6 +59,11 @@ fn test_handles() -> (Handles, std::sync::mpsc::Receiver<WorkerCmd>) {
     (h, cmd_rx)
 }
 
+/// A truecolor Unicode terminal with mouse capture.
+fn test_term() -> super::TermCaps {
+    super::TermCaps::from_env(|k| (k == "TERM").then(|| "xterm-256color".to_string()), crate::platform::Os::Linux)
+}
+
 /// A `UiConfig` with test-sized numbers. Prices come from `settings` (the
 /// default provider's built-in list) unless a test sets `settings.prices`.
 fn test_ui_config() -> UiConfig {
@@ -65,7 +71,8 @@ fn test_ui_config() -> UiConfig {
     use std::sync::Arc;
 
     UiConfig {
-        ascii: false,
+        // Built explicitly, so no test depends on the TERM it runs under.
+        term: test_term(),
         perm: Arc::new(AtomicU8::new(0)),
         // An unknown model: the table's conservative 128k window.
         settings: crate::config::Config { model: "m0".into(), theme: "Rainbow".into(), ..Default::default() },

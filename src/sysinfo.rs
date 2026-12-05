@@ -9,7 +9,7 @@ pub fn network_line(ascii: bool) -> String {
     let sep = if ascii { " - " } else { " · " };
     let mut parts = vec![format!("{dot} ONLINE")];
     // Haiku has no CLI-readable Wi-Fi state (and a VM has no Wi-Fi at all).
-    if !cfg!(target_os = "haiku") {
+    if crate::platform::current().wifi != crate::platform::Wifi::None {
         parts.push(match ssid() {
             Some(s) => format!("WiFi: {s}"),
             None => format!("WiFi: {}", wifi_state()),
@@ -84,7 +84,7 @@ fn macos_ssid_raw() -> Option<String> {
 /// terminal Location Services makes the real name appear). On Linux tries
 /// NetworkManager (nmcli), then iwgetid, then iw.
 fn ssid() -> Option<String> {
-    if cfg!(target_os = "macos") {
+    if crate::platform::current().wifi == crate::platform::Wifi::Mac {
         return match macos_ssid_raw() {
             Some(s) if s == "<redacted>" => macos_ssid_wdutil(),
             other => other,
@@ -192,7 +192,7 @@ pub fn hardware_line(ascii: bool) -> String {
     let mut parts = Vec::new();
     if let Some(b) = board_model() {
         parts.push(b);
-    } else if cfg!(target_os = "haiku") {
+    } else if crate::platform::current().hardware_names_os {
         // No device tree to name the machine; the OS release says more.
         parts.push(os_name());
     }
@@ -225,11 +225,15 @@ pub fn host_descriptor() -> String {
 /// "macOS 26.7.1" on a Mac (it used to say "Linux" there, and the model then
 /// reached for GNU tools like `timeout` that macOS doesn't have).
 pub fn os_name() -> String {
+    use crate::platform::OsRelease;
+    let source = crate::platform::current().os_release;
     #[cfg(target_os = "haiku")]
-    if let Some(name) = haiku_os_name() {
-        return name;
+    if source == OsRelease::Uname {
+        if let Some(name) = haiku_os_name() {
+            return name;
+        }
     }
-    if cfg!(target_os = "macos") {
+    if source == OsRelease::SystemVersionPlist {
         let plist = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").unwrap_or_default();
         let version = plist
             .split("<key>ProductVersion</key>")
@@ -310,7 +314,7 @@ fn parse_kb(s: &str) -> u64 {
 }
 
 fn wifi_state() -> String {
-    if cfg!(target_os = "macos") {
+    if crate::platform::current().wifi == crate::platform::Wifi::Mac {
         // Associated (name possibly hidden by macOS privacy) vs not.
         return if macos_ssid_raw().is_some() { "Online".into() } else { "Offline".into() };
     }

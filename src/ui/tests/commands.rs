@@ -111,7 +111,7 @@ fn slash_commands_offer_their_options() {
     let (h, _cmd_rx) = test_handles();
     for (opt, _) in crate::ui::types::SLASH_OPTIONS {
         let cmd = opt.split(' ').next().unwrap();
-        assert!(crate::ui::types::SLASH_COMMANDS.iter().any(|(c, _)| *c == cmd), "{opt} names no command");
+        assert!(crate::ui::types::SLASH_COMMANDS.iter().any(|(c, _, _)| *c == cmd), "{opt} names no command");
     }
     app.input = "/permissions ".into();
     let opts: Vec<&str> = app.slash_suggestions().iter().map(|(c, _)| *c).collect();
@@ -253,7 +253,7 @@ fn switching_providers_drops_the_old_balance_and_the_ctx_row_shows_the_live_wind
     assert!(app.balance.is_none());
     // the /config row shows (and edits from) the window in effect
     app.handle_event(UiEvent::ContextLimit(8192), &h);
-    assert_eq!(app.setting_value(9), "8192");
+    assert_eq!(app.setting_value(SettingRow::ContextWindow), "8192");
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn the_config_panel_can_switch_the_price_currency() {
     app.mode = Mode::Idle;
     assert_eq!(app.settings.price_currency(), "USD");
     let (h2, cmd_rx2) = test_handles();
-    let row = crate::ui::types::SETTING_ROWS.iter().position(|&r| r == 11).unwrap();
+    let row = SettingRow::ALL.iter().position(|&r| r == SettingRow::PriceCurrency).unwrap();
 
     app.activate_setting(row, 1, &h2);
     assert_eq!((app.price_currency().code, app.settings.price_currency()), ("CNY".to_string(), "CNY".to_string()));
@@ -287,8 +287,8 @@ fn the_currency_row_does_nothing_without_a_price_list() {
     let mut app = App::new(test_ui_config(), Vec::new());
     let (h, cmd_rx) = test_handles();
     app.settings.provider = "box".into();
-    let row = crate::ui::types::SETTING_ROWS.iter().position(|&r| r == 11).unwrap();
-    assert!(app.setting_value(11).contains("no price list"), "{}", app.setting_value(11));
+    let row = SettingRow::ALL.iter().position(|&r| r == SettingRow::PriceCurrency).unwrap();
+    assert!(app.setting_value(SettingRow::PriceCurrency).contains("no price list"), "{}", app.setting_value(SettingRow::PriceCurrency));
     app.activate_setting(row, 1, &h);
     assert!(app.settings.effective_price_list().is_none(), "still hidden");
     assert!(cmd_rx.try_recv().is_err(), "nothing sent to the worker");
@@ -379,10 +379,10 @@ fn an_empty_api_key_edit_keeps_the_saved_key() {
     let (mut app, _h, _cmd_rx) = select_app(&["m0"]);
     app.settings.api_key = "sk-keep".into();
     let (h2, cmd_rx2) = test_handles();
-    app.commit_setting(3, "   ".into(), &h2);
+    app.commit_setting(SettingRow::ApiKey, "   ".into(), &h2);
     assert_eq!(app.settings.api_key, "sk-keep");
     assert!(cmd_rx2.try_recv().is_err(), "nothing is sent to the worker");
-    app.commit_setting(3, "sk-new".into(), &h2);
+    app.commit_setting(SettingRow::ApiKey, "sk-new".into(), &h2);
     assert_eq!(app.settings.api_key, "sk-new");
 }
 
@@ -394,12 +394,12 @@ fn the_config_row_being_edited_shows_what_is_typed() {
     use ratatui::Terminal;
     let mut app = App::new(test_ui_config(), Vec::new());
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    let model_row = crate::ui::types::SETTING_ROWS.iter().position(|&r| r == 2).unwrap();
+    let model_row = SettingRow::ALL.iter().position(|&r| r == SettingRow::Model).unwrap();
     app.mode = Mode::Settings { cursor: model_row, edit: Some("deepseek-v4-pro".into()) };
     let screen = draw(&mut app, &mut term);
     assert!(screen.contains("deepseek-v4-pro"), "{screen}");
     assert!(screen.contains("Enter to save"), "{screen}");
-    let key_row = crate::ui::types::SETTING_ROWS.iter().position(|&r| r == 3).unwrap();
+    let key_row = SettingRow::ALL.iter().position(|&r| r == SettingRow::ApiKey).unwrap();
     app.mode = Mode::Settings { cursor: key_row, edit: Some("sk-secret".into()) };
     let screen = draw(&mut app, &mut term);
     assert!(!screen.contains("sk-secret") && screen.contains("•••••••••"), "{screen}");
@@ -565,9 +565,9 @@ fn the_max_tool_calls_row_refuses_a_typo() {
     assert_eq!(max_tool_calls_setting("-3"), None);
     let mut app = App::new(test_ui_config(), Vec::new());
     let (h, rx) = test_handles();
-    app.commit_setting(10, "25".into(), &h);
+    app.commit_setting(SettingRow::MaxToolCalls, "25".into(), &h);
     assert_eq!(app.settings.max_steps(), 25);
-    app.commit_setting(10, "2O".into(), &h);
+    app.commit_setting(SettingRow::MaxToolCalls, "2O".into(), &h);
     assert_eq!(app.settings.max_steps(), 25, "kept");
     assert_eq!(rx.try_iter().count(), 1, "only the valid entry reached the worker");
 }
@@ -584,10 +584,10 @@ fn the_context_window_row_pins_unpins_and_refuses() {
     assert_eq!(context_window_setting("64k"), None);
     let mut app = App::new(test_ui_config(), Vec::new());
     let (h, rx) = test_handles();
-    app.commit_setting(9, "8192".into(), &h);
+    app.commit_setting(SettingRow::ContextWindow, "8192".into(), &h);
     assert_eq!(app.settings.pinned_context_window(), Some(8192));
     assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Patch(ConfigPatch::ContextWindow(Some(n)))) if n.get() == 8192));
-    app.commit_setting(9, "lots".into(), &h);
+    app.commit_setting(SettingRow::ContextWindow, "lots".into(), &h);
     assert_eq!(app.settings.pinned_context_window(), Some(8192), "kept");
     assert!(rx.try_recv().is_err());
 }
@@ -601,13 +601,13 @@ fn config_rows_apply_the_same_patch_as_the_worker() {
     let mut app = App::new(test_ui_config(), Vec::new());
     let (h, rx) = test_handles();
     app.settings.key_from_env = true;
-    app.commit_setting(3, "sk-new".into(), &h);
+    app.commit_setting(SettingRow::ApiKey, "sk-new".into(), &h);
     assert_eq!(app.settings.api_keys.get(&app.settings.provider).map(String::as_str), Some("sk-new"));
     assert!(!app.settings.key_from_env, "a typed key overrides the env key");
     let cp = crate::config::CustomProvider { name: "box".into(), base_url: "http://a:1/v1".into(), model: "m".into() };
     app.settings.custom_providers.push(cp);
     app.switch_provider("box".into(), "http://a:1/v1".into(), "m".into(), &h);
-    app.commit_setting(1, "http://b:2/v1/".into(), &h);
+    app.commit_setting(SettingRow::BaseUrl, "http://b:2/v1/".into(), &h);
     assert_eq!(app.settings.custom_provider("box").map(|c| c.base_url.as_str()), Some("http://b:2/v1"));
     let mut worker = crate::config::Config { key_from_env: true, ..Default::default() };
     worker.custom_providers.push(crate::config::CustomProvider { name: "box".into(), base_url: "http://a:1/v1".into(), model: "m".into() });

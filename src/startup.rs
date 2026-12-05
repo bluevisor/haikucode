@@ -230,8 +230,8 @@ pub(super) fn run_tui(
     replay: Vec<(String, String)>,
     pick_session: bool,
 ) {
-    let console = ui::detect_ascii();
-    let status = status_lines(&cfg, console);
+    let mut term = ui::TermCaps::detect();
+    let status = status_lines(&cfg, term.ascii);
     let history = load_history();
     let loaded = history.len();
     // Capture UI-relevant config before the worker takes ownership of `cfg`.
@@ -243,17 +243,17 @@ pub(super) fn run_tui(
     askpass::setup(ui_tx.clone());
     let h = agent::spawn(cfg, messages, perm_start, Some(session), ui_tx, None);
 
-    let mut terminal = match ui::setup_terminal() {
+    let mut terminal = match ui::setup_terminal(&mut term) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("failed to start terminal: {e}");
             return;
         }
     };
-    install_panic_hook(console);
+    install_panic_hook(term.clear_on_exit);
     let mut app = ui::App::new(
         ui::UiConfig {
-            ascii: console,
+            term,
             perm: h.shared.perm.clone(),
             settings,
         },
@@ -270,7 +270,7 @@ pub(super) fn run_tui(
     }
 
     let result = ui::run(&mut terminal, &mut app, ui_rx, &h);
-    ui::restore_terminal(console);
+    ui::restore_terminal(term.clear_on_exit);
     if let Err(e) = result {
         eprintln!("ui error: {e}");
     }

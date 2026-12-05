@@ -76,62 +76,119 @@ pub const GLYPHS_A: Glyphs = Glyphs {
     rounded: false,
 };
 
-/// Choose a glyph set. ASCII for dumb terminals, or when forced via
-/// HAIKUCODE_ASCII=1; Unicode otherwise (or forced via HAIKUCODE_UNICODE=1).
-/// TERM=linux stays Unicode: the framebuffer console renders the glyphs we
-/// use at single-cell width (set HAIKUCODE_ASCII=1 on consoles whose font
-/// doesn't cover them).
-pub fn detect_ascii() -> bool {
-    if std::env::var("HAIKUCODE_UNICODE").is_ok() {
-        return false;
-    }
-    if std::env::var("HAIKUCODE_ASCII").is_ok() {
-        return true;
-    }
-    matches!(std::env::var("TERM").as_deref(), Ok("dumb") | Ok("vt100") | Ok("") | Err(_))
+/// What this terminal can display and report, worked out once at startup
+/// (pattern D) instead of re-reading TERM/COLORTERM wherever a frame, a theme
+/// switch or a progress bar needed to know. Tests build one explicitly, so
+/// the UI never depends on the environment it happens to run in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermCaps {
+    /// ASCII glyphs and frames instead of Unicode: dumb terminals, or forced
+    /// with HAIKUCODE_ASCII=1 (HAIKUCODE_UNICODE=1 forces Unicode). TERM=linux
+    /// stays Unicode: the framebuffer console renders the glyphs we use at
+    /// single-cell width (set HAIKUCODE_ASCII=1 on consoles whose font
+    /// doesn't cover them).
+    pub ascii: bool,
+    /// Every glyph is drawn in one cell (ASCII mode, or the Linux framebuffer
+    /// console), so wide chars must be replaced before they desync the grid.
+    pub single_width: bool,
+    /// Only the 16 ANSI colors: the Pi's console ignores an `Rgb` escape and
+    /// keeps whatever color was last set, so themes are snapped to ANSI.
+    pub colors16: bool,
+    /// Capture the mouse (see `want_mouse_capture`).
+    pub mouse: bool,
+    /// The terminal answered the Kitty keyboard-protocol probe, so modified
+    /// keys arrive unambiguously. Only the terminal can say: `setup_terminal`
+    /// fills it in; `from_env` leaves it false.
+    pub kitty_keys: bool,
+    /// The Unicode logo may use `▀`/`▄` half blocks (the platform table's
+    /// call: Haiku Terminal's font smears them).
+    pub half_blocks: bool,
+    /// Clear the screen when leaving: the same terminals that get the ASCII
+    /// fallback (a bare console), where the alternate screen can't be relied
+    /// on to restore what was there.
+    pub clear_on_exit: bool,
 }
 
-/// True when the terminal likely has only 16 colors (Linux console without truecolor).
-pub fn is_16color_terminal() -> bool {
-    // COLORTERM=truecolor or COLORTERM=24bit means true color support.
-    !matches!(std::env::var("COLORTERM").as_deref(), Ok("truecolor") | Ok("24bit"))
-        && matches!(std::env::var("TERM").as_deref(), Ok("linux") | Ok("dumb") | Ok("vt100"))
+impl TermCaps {
+    /// Build from an environment lookup (`std::env::var` in the app, a map in
+    /// tests) and the OS.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>, os: crate::platform::Os) -> TermCaps {
+        let term = get("TERM");
+        let term = term.as_deref();
+        let ascii = if get("HAIKUCODE_UNICODE").is_some() {
+            false
+        } else if get("HAIKUCODE_ASCII").is_some() {
+            true
+        } else {
+            matches!(term, Some("dumb" | "vt100" | "") | None)
+        };
+        // COLORTERM=truecolor or 24bit means true color support, whatever TERM says.
+        let truecolor = matches!(get("COLORTERM").as_deref(), Some("truecolor" | "24bit"));
+        TermCaps {
+            ascii,
+            single_width: ascii || term == Some("linux"),
+            colors16: !truecolor && matches!(term, Some("linux" | "dumb" | "vt100")),
+            mouse: want_mouse_capture(get("HAIKUCODE_MOUSE").as_deref()),
+            kitty_keys: false,
+            half_blocks: crate::platform::caps(os).half_blocks,
+            clear_on_exit: ascii,
+        }
+    }
+
+    /// This process's terminal.
+    pub fn detect() -> TermCaps {
+        TermCaps::from_env(|k| std::env::var(k).ok(), crate::platform::CURRENT)
+    }
 }
 
-/// Slash commands with the one-line description shown in the `/` palette.
-pub const SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("/model", "pick a model from the provider's list"),
-    ("/new", "start a new session (the current one stays saved)"),
-    ("/config", "settings: provider, model, key, reasoning, …"),
-    ("/provider", "set up a provider: pick it, sign in (API key or subscription), choose the model"),
-    ("/compact", "summarize older turns to free context"),
-    ("/effort", "reasoning effort: auto, off, low, medium, high, xhigh, max"),
-    ("/reset", "clear conversation context"),
-    ("/yolo", "toggle YOLO mode: approve everything (also /auto)"),
-    ("/mcp", "MCP servers: pick one to sign in, reconnect, approve…"),
-    ("/memory", "show persistent memory"),
-    ("/theme", "open the theme picker"),
-    ("/statusline", "choose and order the status bar's items"),
-    ("/init", "summarize this project into HAIKUCODE.md"),
-    ("/diff", "show what changed since this session started"),
-    ("/undo", "revert the last haikucode checkpoint commit"),
-    ("/rewind", "pick an earlier prompt: undo haikucode's edits since then and resume from there"),
-    ("/resume", "switch to another saved session in this directory"),
-    ("/rename", "name this session: /rename <name>"),
-    ("/fork", "carry on in a copy of this conversation (the original stays)"),
-    ("/export", "save the conversation as Markdown: /export [--all] [file]"),
-    ("/sessions", "list saved sessions; /sessions delete <id|name>"),
-    ("/review", "review the working tree / branch changes"),
-    ("/status", "model, cwd, git, permissions, context, cost"),
-    ("/cost", "session token usage and cost"),
-    ("/permissions", "list / allow / deny permission rules"),
-    ("/hooks", "list configured lifecycle hooks"),
-    ("/commands", "reload and list custom slash commands"),
-    ("/thinking", "toggle full thinking + tool output vs thoughts and live status (Ctrl+T)"),
-    ("/clear", "clear the screen transcript"),
-    ("/update", "install the latest Haiku Code release from GitHub"),
-    ("/help", "show help"),
-    ("/exit", "quit Haiku Code"),
+/// Capture wheel events by default in every terminal, including Warp, so the
+/// terminal cannot translate them into Up/Down keys that navigate input history.
+/// Explicit HAIKUCODE_MOUSE=0/false/off/no opts out of application mouse handling.
+pub fn want_mouse_capture(override_env: Option<&str>) -> bool {
+    match override_env.map(str::to_ascii_lowercase).as_deref() {
+        Some("1") | Some("true") | Some("on") | Some("yes") => true,
+        Some("0") | Some("false") | Some("off") | Some("no") => false,
+        _ => true,
+    }
+}
+
+/// Slash commands: name, aliases, and the one-line description shown in the
+/// `/` palette. The palette lists the names; `parse_command` resolves a name
+/// or an alias through this table, so a command can't run without a row
+/// here, nor have a row without running.
+pub const SLASH_COMMANDS: &[(&str, &[&str], &str)] = &[
+    ("/model", &[], "pick a model from the provider's list"),
+    ("/new", &[], "start a new session (the current one stays saved)"),
+    ("/config", &[], "settings: provider, model, key, reasoning, …"),
+    ("/provider", &[], "set up a provider: pick it, sign in (API key or subscription), choose the model"),
+    ("/compact", &[], "summarize older turns to free context"),
+    ("/effort", &[], "reasoning effort: auto, off, low, medium, high, xhigh, max"),
+    ("/reset", &[], "clear conversation context"),
+    ("/yolo", &["/auto"], "toggle YOLO mode: approve everything (also /auto)"),
+    ("/mcp", &[], "MCP servers: pick one to sign in, reconnect, approve…"),
+    ("/memory", &[], "show persistent memory"),
+    ("/theme", &[], "open the theme picker"),
+    ("/statusline", &[], "choose and order the status bar's items"),
+    ("/init", &[], "summarize this project into HAIKUCODE.md"),
+    ("/diff", &[], "show what changed since this session started"),
+    ("/undo", &[], "revert the last haikucode checkpoint commit"),
+    ("/rewind", &[], "pick an earlier prompt: undo haikucode's edits since then and resume from there"),
+    ("/resume", &[], "switch to another saved session in this directory"),
+    ("/rename", &[], "name this session: /rename <name>"),
+    ("/fork", &[], "carry on in a copy of this conversation (the original stays)"),
+    ("/export", &[], "save the conversation as Markdown: /export [--all] [file]"),
+    ("/sessions", &[], "list saved sessions; /sessions delete <id|name>"),
+    ("/review", &[], "review the working tree / branch changes"),
+    ("/status", &[], "model, cwd, git, permissions, context, cost"),
+    ("/cost", &[], "session token usage and cost"),
+    ("/permissions", &["/perms"], "list / allow / deny permission rules"),
+    ("/hooks", &[], "list configured lifecycle hooks"),
+    ("/commands", &["/skills"], "reload and list custom slash commands"),
+    ("/thinking", &[], "toggle full thinking + tool output vs thoughts and live status (Ctrl+T)"),
+    ("/clear", &[], "clear the screen transcript"),
+    ("/update", &[], "install the latest Haiku Code release from GitHub"),
+    ("/help", &[], "show help"),
+    ("/exit", &["/quit", "/q"], "quit Haiku Code"),
 ];
 
 /// Most suggestions shown under the composer for a `/` prefix.
@@ -190,26 +247,65 @@ pub fn options_of(cmd: &str) -> impl Iterator<Item = (&'static str, &'static str
         .filter(move |(o, _)| o.strip_prefix(cmd).is_some_and(|r| r.starts_with(' ')))
 }
 
-/// Rows of the `/config` panel, in display order.
-pub const SETTING_LABELS: &[&str] = &[
-    "provider",
-    "base url",
-    "model",
-    "api key",
-    "sign in",
-    "reasoning",
-    "permissions",
-    "auto-commit",
-    "theme",
-    "context window",
-    "max tool calls",
-    "price currency",
-];
+/// A row of the `/config` panel. The panel's cursor is a position in
+/// `SettingRow::ALL`; everything about a row (label, value, what Enter does)
+/// matches on this, never on a bare row number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingRow {
+    Provider,
+    SignIn,
+    BaseUrl,
+    Model,
+    ApiKey,
+    Reasoning,
+    Permissions,
+    AutoCommit,
+    Theme,
+    ContextWindow,
+    MaxToolCalls,
+    PriceCurrency,
+}
 
-/// The `/config` rows shown, as indexes into `SETTING_LABELS` (the panel's
-/// cursor is a position in this list). Sign-in sits right under the provider
-/// it belongs to.
-pub const SETTING_ROWS: &[usize] = &[0, 4, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11];
+impl SettingRow {
+    /// The rows in display order. Sign-in sits right under the provider it
+    /// belongs to.
+    pub const ALL: [SettingRow; 12] = [
+        SettingRow::Provider,
+        SettingRow::SignIn,
+        SettingRow::BaseUrl,
+        SettingRow::Model,
+        SettingRow::ApiKey,
+        SettingRow::Reasoning,
+        SettingRow::Permissions,
+        SettingRow::AutoCommit,
+        SettingRow::Theme,
+        SettingRow::ContextWindow,
+        SettingRow::MaxToolCalls,
+        SettingRow::PriceCurrency,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            SettingRow::Provider => "provider",
+            SettingRow::SignIn => "sign in",
+            SettingRow::BaseUrl => "base url",
+            SettingRow::Model => "model",
+            SettingRow::ApiKey => "api key",
+            SettingRow::Reasoning => "reasoning",
+            SettingRow::Permissions => "permissions",
+            SettingRow::AutoCommit => "auto-commit",
+            SettingRow::Theme => "theme",
+            SettingRow::ContextWindow => "context window",
+            SettingRow::MaxToolCalls => "max tool calls",
+            SettingRow::PriceCurrency => "price currency",
+        }
+    }
+
+    /// The row at a cursor position (clamped, so a stale cursor can't panic).
+    pub fn at(cursor: usize) -> SettingRow {
+        SettingRow::ALL[cursor.min(SettingRow::ALL.len() - 1)]
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum BannerColor {
@@ -250,8 +346,9 @@ pub enum Mode {
     Password { prompt: String },
     /// The ask_user tool: a visible one-line answer to the agent's question.
     Question { prompt: String },
-    /// The `/config` panel. `edit` holds the text buffer while a free-text
-    /// row (base url, model, api key, context window) is being edited.
+    /// The `/config` panel. `cursor` is a position in `SettingRow::ALL`;
+    /// `edit` holds the text buffer while a free-text row (base url, model,
+    /// api key, context window, max tool calls) is being edited.
     Settings { cursor: usize, edit: Option<String> },
     /// A generic selection list (state lives in `App::picker`): cursor +
     /// type-to-filter, used by `/model` for the fetched model list.
@@ -424,11 +521,11 @@ impl Picker {
     }
 }
 
-/// What the UI starts from that isn't a setting: the terminal's glyph mode
+/// What the UI starts from that isn't a setting: the terminal's capabilities
 /// and the shared permission flag. Everything else (model, theme, window,
 /// brief view, status row) is read from `settings`.
 pub struct UiConfig {
-    pub ascii: bool,
+    pub term: TermCaps,
     pub perm: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// The UI's copy of the config; every change goes through `App::patch`.
     pub settings: crate::config::Config,
@@ -455,13 +552,6 @@ pub fn caps_char(key: &KeyEvent, c: char) -> char {
     } else {
         c
     }
-}
-
-/// Returns true if the key is Ctrl+C or Ctrl+D.
-pub fn ctrl_c_or_d(key: &KeyEvent) -> bool {
-    use ratatui::crossterm::event::KeyModifiers;
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
 }
 
 /// How far a key moves the `Picker` highlight, or `None` if it isn't a
@@ -500,6 +590,48 @@ mod picker_tests {
             action: PickAction::Model,
             hint: None,
         }
+    }
+
+    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn term_caps_come_from_the_environment_once() {
+        use crate::platform::Os;
+        let xterm = TermCaps::from_env(env(&[("TERM", "xterm-256color")]), Os::Linux);
+        assert!(!xterm.ascii && !xterm.single_width && !xterm.colors16 && xterm.mouse && !xterm.clear_on_exit);
+        assert!(xterm.half_blocks && !xterm.kitty_keys);
+
+        // The Pi's framebuffer console: Unicode glyphs, one cell each, 16 colors.
+        let console = TermCaps::from_env(env(&[("TERM", "linux")]), Os::Linux);
+        assert!(!console.ascii && console.single_width && console.colors16);
+        let truecolor = TermCaps::from_env(env(&[("TERM", "linux"), ("COLORTERM", "truecolor")]), Os::Linux);
+        assert!(!truecolor.colors16);
+
+        // No TERM at all, or a dumb one: ASCII, and the screen is cleared on exit.
+        for vars in [&[][..], &[("TERM", "dumb")][..], &[("TERM", "vt100")][..], &[("TERM", "")][..]] {
+            let c = TermCaps::from_env(env(vars), Os::Mac);
+            assert!(c.ascii && c.single_width && c.clear_on_exit, "{vars:?}");
+        }
+        // The overrides, Unicode winning over ASCII.
+        assert!(TermCaps::from_env(env(&[("TERM", "xterm"), ("HAIKUCODE_ASCII", "1")]), Os::Mac).ascii);
+        assert!(!TermCaps::from_env(env(&[("HAIKUCODE_UNICODE", "1"), ("HAIKUCODE_ASCII", "1")]), Os::Mac).ascii);
+        assert!(!TermCaps::from_env(env(&[("TERM", "xterm"), ("HAIKUCODE_MOUSE", "off")]), Os::Mac).mouse);
+        // Half blocks are the platform's call.
+        assert!(!TermCaps::from_env(env(&[("TERM", "xterm")]), Os::Haiku).half_blocks);
+    }
+
+    #[test]
+    fn every_setting_row_is_listed_once_with_its_own_label() {
+        let labels: Vec<&str> = SettingRow::ALL.iter().map(|r| r.label()).collect();
+        let mut unique = labels.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), labels.len(), "{labels:?}");
+        // Sign-in right under the provider it belongs to.
+        assert_eq!(&SettingRow::ALL[..2], &[SettingRow::Provider, SettingRow::SignIn]);
+        assert_eq!(SettingRow::at(99), SettingRow::PriceCurrency);
     }
 
     #[test]
