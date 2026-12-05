@@ -162,6 +162,13 @@ pub(super) fn run_oneshot(
                 }
                 emit(serde_json::json!({"type": "tool_result", "ok": ok, "preview": preview}));
             }
+            // Untrusted repo settings (their hooks didn't run): on stderr in
+            // every mode, so a script's stdout stays the answer and the note
+            // is still seen.
+            UiEvent::Notice(s) if crate::trust::is_notice(&s) => {
+                eprintln!("\x1b[33m[{s}]\x1b[0m");
+                emit(serde_json::json!({"type": "notice", "text": s}));
+            }
             UiEvent::Notice(s) | UiEvent::Progress(s) => {
                 if text_mode {
                     if !at_line_start {

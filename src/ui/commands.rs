@@ -222,6 +222,13 @@ impl App {
                 self.send_prompt_as(shown, task, h);
             }
             "permissions" | "perms" => self.permissions_command(_arg, h),
+            "trust" => match crate::trust::command(_arg) {
+                Ok(m) => {
+                    self.push(Kind::Notice, m);
+                    let _ = h.cmd_tx.send(WorkerCmd::ReloadSettings);
+                }
+                Err(e) => self.push(Kind::ErrorK, e),
+            },
             "hooks" => {
                 for line in crate::hooks::Hooks::load().describe() {
                     self.push(Kind::Notice, line);

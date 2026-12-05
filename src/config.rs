@@ -23,7 +23,7 @@ mod tests_models;
 
 pub use credentials::TokenStep;
 pub use patch::ConfigPatch;
-pub use paths::{adopt_picoder, atomic_write, config_dir, config_dir_label, config_path, history_path, memory_path, sessions_dir, setting, settings_layers, with_lock};
+pub use paths::{adopt_picoder, atomic_write, config_dir, config_dir_label, config_path, history_path, memory_path, sessions_dir, setting, settings_files, settings_layers, with_lock};
 pub use providers::{
     auth_methods, built_in_prices, coding_plan_label, coding_plan_url, is_builtin_provider, key_url, known_context_window, no_sub_reason,
     normalize_provider_url, valid_custom_name, AuthMethod, CHATGPT_CODEX_URL, PROVIDERS,
