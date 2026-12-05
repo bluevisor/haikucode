@@ -137,11 +137,15 @@ enum SearchBackend {
     DuckDuckGo,
 }
 
+/// Pick the backend. `chat_key` is the DeepSeek chat key, asked for only
+/// when the deepseek backend is picked without a key of its own: a closure,
+/// so finding it (a config read) costs nothing on every other search.
 fn search_backend(
     choice: Option<&str>,
     url: Option<String>,
     key: Option<String>,
     env: impl Fn(&str) -> Option<String>,
+    chat_key: impl FnOnce() -> Option<String>,
 ) -> std::result::Result<SearchBackend, String> {
     let need = |what: &str, v: Option<String>| v.ok_or(format!("ERROR: web_search is set to {what}"));
     match choice.unwrap_or("auto").to_ascii_lowercase().as_str() {
@@ -152,7 +156,7 @@ fn search_backend(
         }
         "deepseek" => Ok(SearchBackend::DeepSeek(need(
             "deepseek but there's no DeepSeek API key",
-            key.or_else(|| env("DEEPSEEK_API_KEY")),
+            key.or_else(|| env("DEEPSEEK_API_KEY")).or_else(chat_key),
         )?)),
         "duckduckgo" | "ddg" => Ok(SearchBackend::DuckDuckGo),
         _ => Ok(if let Some(u) = url {
@@ -167,22 +171,22 @@ fn search_backend(
     }
 }
 
+/// DeepSeek search reuses the chat key when DeepSeek is the provider. The
+/// read-only tools run without the worker's config, so it's read from disk,
+/// and only when `search_backend` asks for it.
+fn deepseek_chat_key() -> Option<String> {
+    let c = crate::config::Config::load();
+    (c.provider == "deepseek" && !c.api_key.trim().is_empty()).then_some(c.api_key)
+}
+
 /// Search the web and return numbered "title / url / snippet" rows.
 pub fn web_search(http: &ureq::Agent, query: &str) -> String {
     if query.trim().is_empty() {
         return "ERROR: empty query".into();
     }
     let s = |k: &str| crate::config::setting(k).and_then(|v| v.as_str().map(str::to_string)).filter(|v| !v.trim().is_empty());
-    let env = |k: &str| {
-        std::env::var(k).ok().filter(|v| !v.trim().is_empty()).or_else(|| {
-            // DeepSeek search reuses the chat key when DeepSeek is the provider.
-            (k == "DEEPSEEK_API_KEY")
-                .then(crate::config::Config::load)
-                .filter(|c| c.provider == "deepseek" && !c.api_key.trim().is_empty())
-                .map(|c| c.api_key)
-        })
-    };
-    let backend = match search_backend(s("web_search").as_deref(), s("web_search_url"), s("web_search_key"), env) {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let backend = match search_backend(s("web_search").as_deref(), s("web_search_url"), s("web_search_key"), env, deepseek_chat_key) {
         Ok(b) => b,
         Err(e) => return e,
     };
@@ -466,23 +470,32 @@ mod tests {
     #[test]
     fn web_search_backend_is_picked_by_setting_or_available_key() {
         let none = |_: &str| None::<String>;
+        let no_chat = || None::<String>;
         let tavily = |k: &str| (k == "TAVILY_API_KEY").then(|| "tk".to_string());
-        assert_eq!(search_backend(None, None, None, none), Ok(SearchBackend::DuckDuckGo));
-        assert_eq!(search_backend(Some("auto"), None, None, tavily), Ok(SearchBackend::Tavily("tk".into())));
+        assert_eq!(search_backend(None, None, None, none, no_chat), Ok(SearchBackend::DuckDuckGo));
+        assert_eq!(search_backend(Some("auto"), None, None, tavily, no_chat), Ok(SearchBackend::Tavily("tk".into())));
         assert_eq!(
-            search_backend(None, Some("https://sx.local".into()), None, tavily),
+            search_backend(None, Some("https://sx.local".into()), None, tavily, no_chat),
             Ok(SearchBackend::Searxng("https://sx.local".into())),
             "a configured SearXNG wins in auto"
         );
-        assert_eq!(search_backend(Some("Brave"), None, Some("bk".into()), none), Ok(SearchBackend::Brave("bk".into())));
-        assert!(search_backend(Some("brave"), None, None, none).unwrap_err().contains("BRAVE_API_KEY"));
-        assert!(search_backend(Some("searxng"), None, None, none).unwrap_err().contains("web_search_url"));
-        assert_eq!(search_backend(Some("ddg"), None, None, tavily), Ok(SearchBackend::DuckDuckGo));
+        assert_eq!(search_backend(Some("Brave"), None, Some("bk".into()), none, no_chat), Ok(SearchBackend::Brave("bk".into())));
+        assert!(search_backend(Some("brave"), None, None, none, no_chat).unwrap_err().contains("BRAVE_API_KEY"));
+        assert!(search_backend(Some("searxng"), None, None, none, no_chat).unwrap_err().contains("web_search_url"));
+        assert_eq!(search_backend(Some("ddg"), None, None, tavily, no_chat), Ok(SearchBackend::DuckDuckGo));
         // DeepSeek is opt-in (billed per request), never picked by auto.
         let ds = |k: &str| (k == "DEEPSEEK_API_KEY").then(|| "dk".to_string());
-        assert_eq!(search_backend(None, None, None, ds), Ok(SearchBackend::DuckDuckGo));
-        assert_eq!(search_backend(Some("deepseek"), None, None, ds), Ok(SearchBackend::DeepSeek("dk".into())));
-        assert!(search_backend(Some("deepseek"), None, None, none).unwrap_err().contains("DeepSeek API key"));
+        assert_eq!(search_backend(None, None, None, ds, no_chat), Ok(SearchBackend::DuckDuckGo));
+        assert_eq!(search_backend(Some("deepseek"), None, None, ds, no_chat), Ok(SearchBackend::DeepSeek("dk".into())));
+        assert!(search_backend(Some("deepseek"), None, None, none, no_chat).unwrap_err().contains("DeepSeek API key"));
+        // With no key of its own it falls back to the chat key, last, and
+        // nothing else ever looks the chat key up.
+        let chat = || Some("chat".to_string());
+        assert_eq!(search_backend(Some("deepseek"), None, None, none, chat), Ok(SearchBackend::DeepSeek("chat".into())));
+        assert_eq!(search_backend(Some("deepseek"), None, None, ds, chat), Ok(SearchBackend::DeepSeek("dk".into())));
+        let unasked = || -> Option<String> { panic!("the chat key was looked up") };
+        assert_eq!(search_backend(Some("deepseek"), None, Some("sk".into()), none, unasked), Ok(SearchBackend::DeepSeek("sk".into())));
+        assert_eq!(search_backend(None, None, None, ds, unasked), Ok(SearchBackend::DuckDuckGo));
         assert_eq!(deepseek_query(&"é".repeat(200)).chars().count(), 128);
     }
 
