@@ -17,13 +17,16 @@ mod mcp;
 mod money;
 mod native;
 mod oneshot;
+mod platform;
 mod policy;
+mod proc;
 mod sandbox;
 mod sessions;
 mod startup;
 mod subcommands;
 mod sysinfo;
 mod tools;
+mod trust;
 mod ui;
 mod update;
 
@@ -58,15 +61,7 @@ tiny. Avoid heavy installs/compiles unless asked."
 RAM + swap), so builds and compiles are fine when useful."
     };
     // The model assumes GNU/Linux tools unless told otherwise.
-    let shell_rule = if cfg!(target_os = "haiku") {
-        HAIKU_SHELL_RULE
-    } else if cfg!(target_os = "macos") {
-        "\n- The shell is macOS (BSD userland): there is no GNU `timeout` (use the bash tool's \
-`timeout` argument instead), `sed -i` needs an explicit '' suffix, `echo -n` prints a literal \
-`-n` (use printf), and `readlink -f`/`date -d` differ from Linux."
-    } else {
-        ""
-    };
+    let shell_rule = platform::current().shell_rule;
     // Promising checkpoints in a directory with no repo sends the model to a
     // `git log` that isn't there, and lets it edit as if every change could be
     // undone.
@@ -97,22 +92,6 @@ copy (their browser, editor) may be running on this machine.
     )
 }
 
-/// Haiku is not Linux: without this the model reaches for `sudo`, `apt`, `which`
-/// and /proc, and writes into the read-only /boot/system tree.
-const HAIKU_SHELL_RULE: &str = "
-- The OS is Haiku (BeOS lineage), not Linux. The shell is bash with GNU coreutils, but: there is \
-no `sudo` (you already have full rights) and no `which` (use `command -v`); there is no /proc or \
-/sys (use `ps`, `sysinfo`, `listdev`, `df`). HOME is /boot/home.
-- /boot/system is packagefs and read-only. Install software with `pkgman install -y <pkg>` (search \
-with `pkgman search`); put hand-built files in ~/config/non-packaged/{bin,lib,data} instead.
-- Settings live in ~/config/settings, not ~/.config. `finddir B_USER_SETTINGS_DIRECTORY` etc. print \
-the standard paths.
-- Files carry BFS attributes (MIME type, icons): inspect with `listattr`/`catattr`, set with \
-`addattr`. `open <file|url>` opens with the preferred app; GUI apps live in /boot/system/apps and \
-can be scripted with `hey`.
-- Native apps use the C++ Be API (`#include <Application.h>`, link `-lbe`); build with gcc/g++ \
-or `cargo`.";
-
 const HELP: &str = "haikucode — Haiku Code, an agentic coding CLI for Haiku, macOS and Linux
 `hc` is a short alias for `haikucode` in the Haiku package.
 
@@ -141,6 +120,7 @@ in the TUI: @path attaches a file · !cmd runs a shell command · Tab autocomple
 config: ~/config/settings/haikucode/config.json  (key also via HAIKUCODE_API_KEY, or the
         configured provider's var, e.g. DEEPSEEK_API_KEY / OPENAI_API_KEY)
 project: .haikucode/settings.json {permissions: {allow, deny}, hooks, auto_bump_version}
+         (a repo's hooks and allow rules stay off until /trust)
          .haikucode/commands/*.md  custom slash commands ($ARGUMENTS)
 instructions: the first of HAIKUCODE.md / AGENTS.md / CLAUDE.md / GEMINI.md in ~/config/settings/haikucode
               and in each directory from the repo root down to the working directory
@@ -360,7 +340,7 @@ mod tests {
     }
 
     use super::*;
-    use startup::{collect_context, format_history, parse_history, CONTEXT_FILE_CAP, CONTEXT_TOTAL_CAP};
+    use startup::{append_history, collect_context, format_history, parse_history, CONTEXT_FILE_CAP, CONTEXT_TOTAL_CAP};
     use std::fs;
 
     #[test]
@@ -376,6 +356,22 @@ mod tests {
         assert_eq!(parse_history(&text), entries);
         // The old format (no marker) is one entry per line, read verbatim.
         assert_eq!(parse_history("old \\n entry\nsecond"), vec!["old \\n entry", "second"]);
+    }
+
+    /// Two instances that both loaded the same history each add their own
+    /// prompts; neither's are lost (each used to write back its whole list).
+    #[test]
+    fn two_sessions_both_keep_their_prompts() {
+        let dir = scratch("history_merge");
+        let path = dir.join("history");
+        append_history(&path, &["shared".to_string()]).unwrap();
+        append_history(&path, &["from a".to_string()]).unwrap();
+        append_history(&path, &["from b".to_string()]).unwrap();
+        append_history(&path, &[]).unwrap();
+        let back = parse_history(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(back, ["shared", "from a", "from b"]);
+        assert!(!dir.join("history.lock").exists(), "the lock is released");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

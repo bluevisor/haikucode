@@ -75,7 +75,8 @@ fn a_16color_terminal_gets_a_palette_with_no_rgb_left_in_it() {
         }
         assert_eq!(safe.user_bg, Color::DarkGray, "{theme}: band stays visible");
         // A truecolor terminal is left completely alone.
-        let full = palette_for(theme);
+        assert_eq!(palette_for(theme, true).assistant, safe.assistant, "{theme}: the TUI snaps on 16 colors");
+        let full = palette_for(theme, false);
         assert_eq!(full.assistant, palette_by_name(theme).assistant);
     }
     // The Rainbow theme's near-white still reads as a bright color, and the
@@ -143,7 +144,7 @@ fn brief_mode_summarizes_and_full_mode_shows_everything() {
 
     let mut app = App::new(test_ui_config(), Vec::new());
     app.transcript.clear();
-    app.show_thinking = false;
+    app.settings.show_thinking = false;
     app.push(Kind::Reasoning, "Check the config loader first. Then the UI.".to_string());
     app.push(Kind::Tool, "read_file src/config.rs".to_string());
     app.push(Kind::ToolResult, "SECRET_TOOL_OUTPUT".to_string());
@@ -165,7 +166,7 @@ fn brief_mode_summarizes_and_full_mode_shows_everything() {
     assert!(!screen.contains("changed") && !screen.contains("src/ui.rs"), "{screen}");
     assert!(!screen.contains("added_line"), "{screen}");
 
-    app.show_thinking = true;
+    app.settings.show_thinking = true;
     let screen = draw(&mut app, &mut term);
     assert!(screen.contains("SECRET_TOOL_OUTPUT") && screen.contains("Then the UI."), "{screen}");
 }
@@ -184,7 +185,7 @@ fn committing_live_thinking_does_not_shift_the_screen() {
         for after_tool in [false, true] {
             let mut app = App::new(test_ui_config(), Vec::new());
             app.transcript.clear();
-            app.show_thinking = show;
+            app.settings.show_thinking = show;
             app.push(Kind::User, "do it".to_string());
             if after_tool {
                 app.push(Kind::Tool, "read_file a.rs".to_string());
@@ -212,7 +213,7 @@ fn prompt_is_acknowledged_before_the_first_model_token() {
     let mut app = App::new(test_ui_config(), Vec::new());
     let (h, _rx) = test_handles();
     app.transcript.clear();
-    app.show_thinking = false;
+    app.settings.show_thinking = false;
     let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
     app.send_prompt("hi".into(), &h);
     let screen = draw(&mut app, &mut term);
@@ -241,7 +242,7 @@ fn current_activity_is_replaced_and_removed_without_losing_thoughts() {
     let mut app = App::new(test_ui_config(), Vec::new());
     let (h, _rx) = test_handles();
     app.transcript.clear();
-    app.show_thinking = false;
+    app.settings.show_thinking = false;
     app.set_busy();
     let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
     app.handle_event(UiEvent::Reasoning("Check the renderer first.".into()), &h);
@@ -259,7 +260,7 @@ fn current_activity_is_replaced_and_removed_without_losing_thoughts() {
     let screen = draw(&mut app, &mut term);
     assert!(screen.contains("Check the renderer first."), "{screen}");
     assert!(!screen.contains("bash cargo test") && !screen.contains("considered"), "{screen}");
-    app.show_thinking = true;
+    app.settings.show_thinking = true;
     let screen = draw(&mut app, &mut term);
     assert!(screen.contains("read_file src/ui.rs") && screen.contains("bash cargo test"), "{screen}");
 }
@@ -271,7 +272,7 @@ fn brief_activity_updates_in_place_and_disappears_after_the_turn() {
 
     let mut app = App::new(test_ui_config(), Vec::new());
     app.transcript.clear();
-    app.show_thinking = false;
+    app.settings.show_thinking = false;
     let (h, _rx) = test_handles();
     let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
     app.set_busy();
@@ -301,7 +302,7 @@ fn brief_activity_updates_in_place_and_disappears_after_the_turn() {
     assert!(screen.contains("Check the configuration.") && screen.contains("Done."), "{screen}");
     assert!(!screen.contains("Editing") && !screen.contains("src/ui.rs"), "{screen}");
 
-    app.show_thinking = true;
+    app.settings.show_thinking = true;
     let screen = draw(&mut app, &mut term);
     assert!(screen.contains("PRIVATE_TOOL_OUTPUT") && screen.contains("Then test it."), "{screen}");
 }
@@ -328,7 +329,7 @@ fn multi_line_tool_output_keeps_its_lines() {
     use ratatui::Terminal;
 
     let mut app = App::new(test_ui_config(), Vec::new());
-    app.show_thinking = true;
+    app.settings.show_thinking = true;
     app.transcript.clear();
     app.push(
         crate::ui::types::Kind::ToolResult,

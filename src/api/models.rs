@@ -18,7 +18,7 @@ pub fn fetch_balance(http: &ureq::Agent, cfg: &Config) -> Option<Balance> {
         .into_string()
         .ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    pick_balance(&v, &Currency::parse(&cfg.price_currency))
+    pick_balance(&v, &Currency::parse(&cfg.price_currency()))
 }
 
 /// Units of `to` per one `from`, from the ECB reference rates (Frankfurter:

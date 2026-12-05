@@ -2,7 +2,7 @@
 //! transcript line rendering, and terminal-width queries.
 
 use super::palette::{self, Palette};
-use super::types::{BannerColor, Glyphs, Kind, is_16color_terminal};
+use super::types::{BannerColor, Glyphs, Kind, TermCaps};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -37,10 +37,9 @@ pub fn pad1(r: Rect) -> Rect {
 /// reads as one element. On a 16-color terminal the amber/red and the track are
 /// named ANSI colors instead: an RGB would be emitted as an escape sequence the
 /// console ignores, leaving the bar in whatever color was last set.
-pub fn bar(frac: f64, width: usize, accent: Color) -> Vec<Span<'static>> {
+pub fn bar(frac: f64, width: usize, accent: Color, sixteen: bool) -> Vec<Span<'static>> {
     let frac = frac.clamp(0.0, 1.0);
     let filled = (frac * width as f64).round() as usize;
-    let sixteen = is_16color_terminal();
     let fill = if frac < 0.8 {
         accent
     } else if frac < 0.95 {
@@ -105,6 +104,28 @@ fn attach_token(tok: &str) -> Option<&str> {
     (!p.is_empty()).then_some(p)
 }
 
+/// The text of an `@path` attachment: a regular file (symlinks followed, a
+/// FIFO or device refused instead of hanging the composer), its first 1 MB
+/// (the model sees 20 000 chars of it anyway). None for binary files.
+fn read_attachment(path: &std::path::Path, shown: &str) -> Option<String> {
+    use std::io::Read;
+    const CAP: usize = 1_000_000;
+    let (file, _) = crate::tools::open_regular(path, shown, true, "read").ok()?;
+    let mut buf = Vec::new();
+    file.take(CAP as u64).read_to_end(&mut buf).ok()?;
+    match String::from_utf8(buf) {
+        Ok(s) => Some(s),
+        // Cut mid-character at the cap: keep the text before it.
+        Err(e) if e.as_bytes().len() == CAP && e.utf8_error().valid_up_to() + 3 >= CAP => {
+            let n = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(n);
+            String::from_utf8(bytes).ok()
+        }
+        Err(_) => None,
+    }
+}
+
 /// Expand `@path` tokens into appended fenced file contents for the model.
 /// Image paths are skipped (handled by `extract_images`). Returns
 /// (text_to_send, attached_paths). Display text keeps the raw `@path`.
@@ -116,7 +137,7 @@ pub fn expand_attachments(text: &str) -> (String, Vec<String>) {
         if crate::tools::is_image_path(p) {
             continue;
         }
-        if let Ok(content) = std::fs::read_to_string(expand_user(p)) {
+        if let Some(content) = read_attachment(&expand_user(p), p) {
             let body = crate::api::truncate(&content, 20000);
             blocks.push_str(&format!("\n\n--- {p} ---\n```\n{body}\n```"));
             attached.push(p.to_string());
@@ -147,101 +168,193 @@ pub fn extract_images(text: &str) -> (Vec<String>, Vec<String>) {
     (uris, names)
 }
 
-/// A fresh temp path for an image the composer attaches by `@path`. No
-/// whitespace in it, since `@path` tokens split on whitespace.
-fn paste_temp_path(ext: &str) -> std::path::PathBuf {
+/// How long a clipboard helper may take. They run on the UI thread, and
+/// `xclip -o` waits forever on a selection owner that stopped answering.
+const PASTE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+const COPY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Largest clipboard image read (a 4K screenshot PNG is a few MB).
+const MAX_IMAGE: usize = 64 * 1024 * 1024;
+/// Enough of a helper's stderr to say why it failed.
+const ERR_CAP: usize = 16 * 1024;
+
+/// Create a directory only this user can enter, at a name nobody had: the
+/// create fails rather than reuse an existing path (or someone's symlink),
+/// so the files clipboard tools write into it by name can't be redirected.
+fn make_private_dir(base: &std::path::Path, stem: &str) -> Result<std::path::PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64 ^ d.as_secs().rotate_left(32))
+            .unwrap_or(0);
+        let nonce = nanos ^ N.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let dir = base.join(format!("{stem}-{}-{nonce:016x}", std::process::id()));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        match b.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("temp dir {}: {e}", dir.display())),
+        }
+    }
+    Err("couldn't create a private temp dir".into())
+}
+
+/// This process's private directory for pasted images, made on first use.
+fn paste_dir() -> Result<&'static std::path::Path, String> {
+    static DIR: std::sync::OnceLock<Result<std::path::PathBuf, String>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| make_private_dir(&std::env::temp_dir(), "haikucode-paste"))
+        .as_ref()
+        .map(|p| p.as_path())
+        .map_err(Clone::clone)
+}
+
+/// A fresh path, inside the private paste dir, for an image the composer
+/// attaches by `@path`. No whitespace in it, since `@path` tokens split on
+/// whitespace.
+fn paste_temp_path(ext: &str) -> Result<std::path::PathBuf, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("haikucode-paste-{}-{n}.{ext}", std::process::id()))
+    Ok(paste_dir()?.join(format!("paste-{n}.{ext}")))
+}
+
+/// Write `bytes` to a file that must not exist yet (never through a
+/// symlink someone left at that name), readable by this user only.
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(bytes)
+}
+
+/// Run a clipboard helper with `extra` args after the table's, through the
+/// process boundary (deadline, own process group, capped output).
+fn clip_run(
+    tool: crate::platform::ClipTool,
+    extra: &[&std::ffi::OsStr],
+    deadline: std::time::Duration,
+    cap: usize,
+    stdin: Option<&[u8]>,
+) -> std::io::Result<crate::proc::Output> {
+    let mut cmd = std::process::Command::new(tool.0);
+    cmd.args(tool.1).args(extra);
+    crate::proc::run(&mut cmd, deadline, cap, stdin)
+}
+
+/// Whether a helper ran to a clean exit.
+fn clip_ok(out: &crate::proc::Output) -> bool {
+    matches!(out.end, crate::proc::End::Exited(s) if s.success())
+}
+
+/// The PNG a stdout-paste helper (`wl-paste`, `xclip -o`) printed, or why
+/// there is none. A helper that ran but printed something else means the
+/// clipboard holds no image; one that hung means the app owning the
+/// selection stopped answering.
+fn png_from(cmd: &str, out: &crate::proc::Output) -> Result<Vec<u8>, String> {
+    if out.end == crate::proc::End::TimedOut {
+        return Err(format!("{cmd} didn't answer: the app holding the clipboard may be stuck"));
+    }
+    if out.stdout.dropped > 0 {
+        return Err("the clipboard image is too large".into());
+    }
+    if clip_ok(out) && out.stdout.bytes.starts_with(b"\x89PNG") {
+        return Ok(out.stdout.bytes.clone());
+    }
+    Err("no image on the clipboard".into())
 }
 
 /// Save the system clipboard's image to a temp PNG and return its path.
 /// Terminals only paste text, so an image copied to the clipboard (a
 /// screenshot, say) never arrives as a paste event; Ctrl+V fetches it here.
+/// Which tools, in which order, is the platform table's call.
 pub fn clipboard_image() -> Result<String, String> {
-    let path = paste_temp_path("png");
-    let p = path.to_string_lossy().to_string();
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            "set f to open for access POSIX file \"{p}\" with write permission\n\
-             try\n\
-             write (the clipboard as «class PNGf») to f\n\
-             on error e\n\
-             close access f\n\
-             error e\n\
-             end try\n\
-             close access f"
-        );
-        let out = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| format!("osascript: {e}"))?;
-        let ok = out.status.success() && std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
-        if !ok {
-            let _ = std::fs::remove_file(&path);
-            return Err("no image on the clipboard".into());
-        }
-        Ok(p)
-    }
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "haiku")))]
-    {
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let tries: [(&str, &[&str]); 2] = [
-            ("wl-paste", &["--no-newline", "--type", "image/png"]),
-            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]),
-        ];
-        let order: Vec<_> = if wayland { tries.iter().collect() } else { tries.iter().rev().collect() };
-        let mut missing = Vec::new();
-        for (cmd, args) in order {
-            match std::process::Command::new(cmd).args(*args).output() {
-                Ok(out) if out.status.success() && out.stdout.starts_with(b"\x89PNG") => {
-                    std::fs::write(&path, &out.stdout).map_err(|e| e.to_string())?;
-                    return Ok(p);
+    use crate::platform::{self, ClipOp, PasteVia};
+    let os = platform::CURRENT;
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let tools = platform::clipboard_tools(os, wayland, ClipOp::PasteImage);
+    match platform::caps(os).paste {
+        PasteVia::Unsupported => Err("clipboard images aren't supported here; drop the file in or type @path".into()),
+        PasteVia::Stdout => {
+            let mut missing = Vec::new();
+            for &(cmd, args) in tools {
+                match clip_run((cmd, args), &[], PASTE_DEADLINE, MAX_IMAGE, None) {
+                    // Couldn't start: not installed, try the next one.
+                    Err(_) => missing.push(cmd),
+                    Ok(out) => {
+                        let png = png_from(cmd, &out)?;
+                        let path = paste_temp_path("png")?;
+                        write_new(&path, &png).map_err(|e| e.to_string())?;
+                        return Ok(path.to_string_lossy().into_owned());
+                    }
                 }
-                Ok(_) => return Err("no image on the clipboard".into()),
-                Err(_) => missing.push(*cmd),
             }
+            Err(format!("reading clipboard images needs {}", missing.join(" or ")))
         }
-        Err(format!("reading clipboard images needs {}", missing.join(" or ")))
-    }
-    // Haiku: `clipboard -s` saves the whole clipboard, image included, as a
-    // flattened BMessage; the bitmap in it goes through the PNG translator.
-    #[cfg(target_os = "haiku")]
-    {
-        let msg = paste_temp_path("msg");
-        let bits = paste_temp_path("bits");
-        let saved = std::process::Command::new("clipboard")
-            .arg("-s")
-            .arg(&msg)
-            .output()
-            .map_err(|e| format!("clipboard: {e}"))?;
-        let clip = std::fs::read(&msg).unwrap_or_default();
-        let _ = std::fs::remove_file(&msg);
-        let image = saved.status.success().then(|| super::beclip::clipboard_bits(&clip)).flatten();
-        let Some(image) = image else {
-            return Err("no image on the clipboard".into());
-        };
-        std::fs::write(&bits, image).map_err(|e| e.to_string())?;
-        let out = std::process::Command::new("translate")
-            .arg(&bits)
-            .arg(&path)
-            .arg("image/png")
-            .output();
-        let _ = std::fs::remove_file(&bits);
-        let ok = out.is_ok_and(|o| o.status.success())
-            && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
-        if !ok {
-            let _ = std::fs::remove_file(&path);
-            return Err("couldn't convert the clipboard image to PNG".into());
+        PasteVia::AppleScript => {
+            let path = paste_temp_path("png")?;
+            let p = path.to_string_lossy().into_owned();
+            let script = format!(
+                "set f to open for access POSIX file \"{p}\" with write permission\n\
+                 try\n\
+                 write (the clipboard as «class PNGf») to f\n\
+                 on error e\n\
+                 close access f\n\
+                 error e\n\
+                 end try\n\
+                 close access f"
+            );
+            let tool = tools.first().copied().ok_or("no clipboard tool")?;
+            let out = clip_run(tool, &["-e".as_ref(), script.as_ref()], PASTE_DEADLINE, ERR_CAP, None)
+                .map_err(|e| format!("{}: {e}", tool.0))?;
+            let ok = clip_ok(&out) && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
+            if !ok {
+                let _ = std::fs::remove_file(&path);
+                return Err("no image on the clipboard".into());
+            }
+            Ok(p)
         }
-        Ok(p)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = p;
-        Err("clipboard images aren't supported here; drop the file in or type @path".into())
+        // `clipboard -s` saves the whole clipboard, image included, as a
+        // flattened BMessage; the bitmap in it goes through the PNG translator.
+        PasteVia::HaikuClipboard => {
+            let path = paste_temp_path("png")?;
+            let msg = paste_temp_path("msg")?;
+            let bits = paste_temp_path("bits")?;
+            let tool = tools.first().copied().ok_or("no clipboard tool")?;
+            let saved = clip_run(tool, &[msg.as_os_str()], PASTE_DEADLINE, ERR_CAP, None)
+                .map_err(|e| format!("{}: {e}", tool.0))?;
+            let clip = std::fs::read(&msg).unwrap_or_default();
+            let _ = std::fs::remove_file(&msg);
+            let image = clip_ok(&saved).then(|| super::beclip::clipboard_bits(&clip)).flatten();
+            let Some(image) = image else {
+                return Err("no image on the clipboard".into());
+            };
+            write_new(&bits, &image).map_err(|e| e.to_string())?;
+            let out = clip_run(
+                ("translate", &[]),
+                &[bits.as_os_str(), path.as_os_str(), "image/png".as_ref()],
+                PASTE_DEADLINE,
+                ERR_CAP,
+                None,
+            );
+            let _ = std::fs::remove_file(&bits);
+            let ok = out.is_ok_and(|o| clip_ok(&o)) && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
+            if !ok {
+                let _ = std::fs::remove_file(&path);
+                return Err("couldn't convert the clipboard image to PNG".into());
+            }
+            Ok(path.to_string_lossy().into_owned())
+        }
     }
 }
 
@@ -326,7 +439,7 @@ pub fn pasted_image_attachments(text: &str) -> Option<String> {
         }
         if w.contains(char::is_whitespace) {
             let ext = std::path::Path::new(w).extension()?.to_str()?.to_ascii_lowercase();
-            let tmp = paste_temp_path(&ext);
+            let tmp = paste_temp_path(&ext).ok()?;
             std::fs::copy(expand_user(w), &tmp).ok()?;
             out.push(format!("@{}", tmp.display()));
         } else {
@@ -515,10 +628,10 @@ pub fn render_tline(
     width: usize,
     g: Glyphs,
     p: &Palette,
-    single_width: bool,
+    term: &TermCaps,
 ) {
     for (i, raw) in text.split('\n').enumerate() {
-        render_one_line(out, kind, raw, lead && i == 0, color, width, g, p, single_width);
+        render_one_line(out, kind, raw, lead && i == 0, color, width, g, p, term);
     }
 }
 
@@ -532,21 +645,22 @@ fn render_one_line(
     width: usize,
     g: Glyphs,
     p: &Palette,
-    single_width: bool,
+    term: &TermCaps,
 ) {
-    let text = &*clean_text(text, single_width);
+    let text = &*clean_text(text, term.single_width);
+    let sixteen = term.colors16;
     let (indent, glyph) = layout(kind, g);
     let (mut base, mut glyph_style) = palette::colors(kind, p);
     let mut art = None;
     if let Some(bc) = color {
-        let rainbow = if is_16color_terminal() { palette::APPLE_RAINBOW_16 } else { palette::APPLE_RAINBOW };
+        let rainbow = if sixteen { palette::APPLE_RAINBOW_16 } else { palette::APPLE_RAINBOW };
         let c = match bc {
             BannerColor::Fixed(c) => c,
-            BannerColor::Rainbow(i, _) => palette::banner_row_color(p, &rainbow, i, is_16color_terminal()),
+            BannerColor::Rainbow(i, _) => palette::banner_row_color(p, &rainbow, i, sixteen),
             BannerColor::Accent => p.accent,
         };
         if let BannerColor::Rainbow(i, half) = bc {
-            let below = palette::banner_row_color(p, &rainbow, i + 1, is_16color_terminal());
+            let below = palette::banner_row_color(p, &rainbow, i + 1, sixteen);
             art = Some((c, half.then_some(below)));
         }
         base = base.fg(c);
@@ -589,7 +703,7 @@ fn render_one_line(
         }
         let used = prefix_w + piece.chars().count();
         match art {
-            Some((top, bottom)) => spans.extend(art_spans(&piece, top, bottom, p.bg, base)),
+            Some((top, bottom)) => spans.extend(art_spans(&piece, top, bottom, p.bg, base, sixteen)),
             None => spans.push(Span::styled(piece, base)),
         }
         // Extend the gray band to the full width.
@@ -606,8 +720,8 @@ fn render_one_line(
 /// `░` shadow as background-colored spaces: fonts draw block elements at their
 /// own widths (Haiku Terminal's fallback glyph is wider than a cell, so the
 /// logo smeared across the line); a space is one cell everywhere.
-fn art_spans(piece: &str, top: Color, bottom: Option<Color>, bg: Color, base: Style) -> Vec<Span<'static>> {
-    let shadow = palette::shadow_color(top, bg, is_16color_terminal());
+fn art_spans(piece: &str, top: Color, bottom: Option<Color>, bg: Color, base: Style, sixteen: bool) -> Vec<Span<'static>> {
+    let shadow = palette::shadow_color(top, bg, sixteen);
     let cell = |ch: char| match (ch, bottom) {
         ('█', Some(b)) => ('▀', Style::default().fg(top).bg(b)),
         ('▀', Some(_)) => ('▀', Style::default().fg(top)),
@@ -716,41 +830,20 @@ pub fn selected_text(
     out.trim_end().to_string()
 }
 
-/// Put `text` on the system clipboard. Each platform has its own tool — Haiku's
-/// `clipboard -i` takes the text on stdin, macOS has `pbcopy`, Wayland/X11 have
-/// `wl-copy`/`xclip`/`xsel` — and when none is there (ssh to a box without them,
-/// a bare console) OSC 52 asks the terminal itself, which iTerm, Kitty, WezTerm,
-/// Alacritty and Ghostty honour.
+/// Put `text` on the system clipboard. Each platform has its own tool (the
+/// platform table's `clipboard_tools`: Haiku's `clipboard -i`, macOS's
+/// `pbcopy`, wl-copy/xclip/xsel in the session's order) — and when none runs
+/// (ssh to a box without them, a bare console) OSC 52 asks the terminal
+/// itself, which iTerm, Kitty, WezTerm, Alacritty and Ghostty honour.
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use crate::platform::{self, ClipOp};
     use std::io::Write;
-    use std::process::{Command, Stdio};
 
-    #[cfg(target_os = "macos")]
-    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
-    #[cfg(target_os = "haiku")]
-    let candidates: &[(&str, &[&str])] = &[("clipboard", &["-i"])];
-    #[cfg(not(any(target_os = "macos", target_os = "haiku")))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
-
-    for (program, args) in candidates {
-        let Ok(mut child) = Command::new(program)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        let wrote = match child.stdin.take() {
-            Some(mut stdin) => stdin.write_all(text.as_bytes()).is_ok(), // dropped: EOF
-            None => false,
-        };
-        if wrote && child.wait().is_ok_and(|status| status.success()) {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    for &tool in platform::clipboard_tools(platform::CURRENT, wayland, ClipOp::Copy) {
+        // Output discarded (cap 0): wl-copy and xclip fork a helper that
+        // serves the selection and would hold a captured pipe open.
+        if clip_run(tool, &[], COPY_DEADLINE, 0, Some(text.as_bytes())).is_ok_and(|o| clip_ok(&o)) {
             return Ok(());
         }
     }
@@ -784,6 +877,21 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A truecolor Unicode terminal, whatever this test process's TERM says.
+    fn test_term() -> TermCaps {
+        TermCaps::from_env(|k| (k == "TERM").then(|| "xterm-256color".to_string()), crate::platform::Os::Linux)
+    }
+
+    /// The 16-color console gets named ANSI colors, never an RGB escape it
+    /// would ignore; truecolor keeps the shades.
+    #[test]
+    fn the_context_bar_snaps_to_ansi_on_a_16_color_console() {
+        let bg = |spans: &[Span<'static>]| spans.iter().map(|s| s.style.bg.unwrap()).collect::<Vec<_>>();
+        assert_eq!(bg(&bar(0.97, 8, Color::Cyan, true)), vec![Color::Red]);
+        assert_eq!(bg(&bar(0.5, 8, Color::Cyan, true)), vec![Color::Cyan, Color::Black]);
+        assert!(matches!(bg(&bar(0.97, 8, Color::Cyan, false))[0], Color::Rgb(..)));
+    }
 
     /// A selection copies the cells that were drawn: wide characters once
     /// (their second cell is empty), trailing blanks trimmed, rows in reading
@@ -830,7 +938,7 @@ mod tests {
     fn logo_cell_rows_render_as_colored_cells_not_block_glyphs() {
         let p = palette::palette_by_name("Rainbow");
         let mut out = Vec::new();
-        render_tline(&mut out, Kind::Banner, " ██ ░░x", false, Some(BannerColor::Rainbow(0, false)), 80, super::super::types::GLYPHS_U, &p, false);
+        render_tline(&mut out, Kind::Banner, " ██ ░░x", false, Some(BannerColor::Rainbow(0, false)), 80, super::super::types::GLYPHS_U, &p, &test_term());
         let spans = &out[0].spans;
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "      x");
@@ -842,7 +950,7 @@ mod tests {
     fn logo_half_rows_color_each_pixel_row() {
         let p = palette::palette_by_name("Rainbow");
         let mut out = Vec::new();
-        render_tline(&mut out, Kind::Banner, " ██ ▄x", false, Some(BannerColor::Rainbow(0, true)), 80, super::super::types::GLYPHS_U, &p, false);
+        render_tline(&mut out, Kind::Banner, " ██ ▄x", false, Some(BannerColor::Rainbow(0, true)), 80, super::super::types::GLYPHS_U, &p, &test_term());
         let spans = &out[0].spans;
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, " ▀▀ ▄x");
@@ -886,6 +994,95 @@ mod tests {
         let rows = question_lines(&long, 20, true);
         assert!(rows.last().unwrap().ends_with("..."));
         assert!(rows.iter().all(|r| r.chars().count() <= 20));
+    }
+
+    /// An `@path` naming a FIFO used to hang the composer in open(); a
+    /// regular file still attaches, and a huge one is read only up to the cap.
+    #[test]
+    #[cfg(unix)]
+    fn attachments_refuse_fifos_and_cap_the_read() {
+        let dir = std::env::temp_dir().join(format!("haikucode-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let f = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_attachment(&f, "pipe"));
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked on a FIFO"), None);
+        let big = dir.join("big.txt");
+        std::fs::write(&big, "é".repeat(600_000)).unwrap(); // 1.2 MB, two bytes a char
+        let text = read_attachment(&big, "big.txt").unwrap();
+        assert_eq!(text.len(), 1_000_000, "capped at a character boundary");
+        let (sent, attached) = expand_attachments(&format!("look @{}", big.display()));
+        assert_eq!(attached.len(), 1);
+        assert!(sent.contains("[truncated"), "the model still gets the truncated head");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Clipboard images land in a fresh 0700 directory, and files written
+    /// there refuse an existing name — so a symlink planted at a predictable
+    /// /tmp name can't redirect the write.
+    #[test]
+    #[cfg(unix)]
+    fn paste_files_are_private_and_never_follow_a_planted_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("haikucode-privdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let a = make_private_dir(&base, "t").unwrap();
+        let b = make_private_dir(&base, "t").unwrap();
+        assert_ne!(a, b, "every call gets its own directory");
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let f = a.join("x.png");
+        write_new(&f, b"\x89PNG").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(write_new(&f, b"again").is_err(), "an existing file is never overwritten");
+        let target = base.join("victim");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = a.join("link.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_new(&link, b"evil").is_err(), "a symlink is never followed");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert!(paste_temp_path("png").unwrap().starts_with(paste_dir().unwrap()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A paste helper that hangs, overflows, or prints something that isn't
+    /// a PNG each say so; only a clean exit with PNG bytes is an image.
+    #[test]
+    #[cfg(unix)]
+    fn paste_output_is_classified() {
+        use crate::proc::{End, Output, Stream};
+        use std::os::unix::process::ExitStatusExt;
+        let out = |end, bytes: &[u8], dropped| Output {
+            end,
+            stdout: Stream { bytes: bytes.to_vec(), dropped, lines: 0 },
+            stderr: Stream::default(),
+        };
+        let ok = End::Exited(std::process::ExitStatus::from_raw(0));
+        let failed = End::Exited(std::process::ExitStatus::from_raw(1 << 8));
+        assert_eq!(png_from("xclip", &out(ok, b"\x89PNGdata", 0)).unwrap(), b"\x89PNGdata");
+        assert!(png_from("xclip", &out(End::TimedOut, b"", 0)).unwrap_err().contains("didn't answer"));
+        assert!(png_from("xclip", &out(ok, b"\x89PNG", 9)).unwrap_err().contains("too large"));
+        assert_eq!(png_from("xclip", &out(ok, b"hello", 0)).unwrap_err(), "no image on the clipboard");
+        assert_eq!(png_from("xclip", &out(failed, b"\x89PNG", 0)).unwrap_err(), "no image on the clipboard");
+    }
+
+    /// A helper that never exits is cut off at the deadline instead of
+    /// freezing the UI thread.
+    #[test]
+    #[cfg(unix)]
+    fn a_hung_clipboard_tool_hits_the_deadline() {
+        let t = std::time::Instant::now();
+        let out = clip_run(("sleep", &["30"]), &[], std::time::Duration::from_millis(200), 0, None).unwrap();
+        assert_eq!(out.end, crate::proc::End::TimedOut);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

@@ -1,9 +1,10 @@
 use super::helpers::clean_text;
 use super::palette::palette_by_name;
+use super::types::want_mouse_capture;
 use super::{
-    echo_excerpt, palette_for, want_mouse_capture, App, ConfigPatch, Handles, KeyCode, KeyEvent,
+    echo_excerpt, palette_for, App, ConfigPatch, Handles, KeyCode, KeyEvent,
     KeyModifiers, Mode, ProviderDraft, ProviderStep, MouseAction, MouseButton, MouseEventKind, SelectKind, ECHO_LINES,
-    TAB_W, THEMES, UiConfig, UiEvent, WorkerCmd,
+    SettingRow, TAB_W, THEMES, UiConfig, UiEvent, View, WorkerCmd,
 };
 
 mod transcript;
@@ -26,10 +27,11 @@ fn sent_kinds(rx: &std::sync::mpsc::Receiver<WorkerCmd>) -> Vec<String> {
             WorkerCmd::Patch(ConfigPatch::AddProvider(c)) => format!("add {} {} [{}]", c.name, c.base_url, c.model),
             WorkerCmd::Patch(ConfigPatch::Provider { provider, .. }) => format!("switch {provider}"),
             WorkerCmd::Patch(ConfigPatch::ProviderKey { provider, key }) => format!("key {provider} {key}"),
+            WorkerCmd::Patch(ConfigPatch::ClearKey(p)) => format!("clearkey {p}"),
             WorkerCmd::Patch(ConfigPatch::ProviderAuth { provider, mode }) => format!("auth {provider} {mode}"),
             WorkerCmd::Patch(ConfigPatch::SignOut(p)) => format!("signout {p}"),
             WorkerCmd::Login(p) => format!("login {p}"),
-            WorkerCmd::SetModel(m) => format!("model {m}"),
+            WorkerCmd::Patch(ConfigPatch::Model(m)) => format!("model {m}"),
             WorkerCmd::ListModels => "models".into(),
             _ => "other".into(),
         })
@@ -57,24 +59,23 @@ fn test_handles() -> (Handles, std::sync::mpsc::Receiver<WorkerCmd>) {
     (h, cmd_rx)
 }
 
-/// A `UiConfig` with test-sized numbers; `price_*` are zeroed so costs are
-/// deterministic unless a test sets them.
+/// A truecolor Unicode terminal with mouse capture.
+fn test_term() -> super::TermCaps {
+    super::TermCaps::from_env(|k| (k == "TERM").then(|| "xterm-256color".to_string()), crate::platform::Os::Linux)
+}
+
+/// A `UiConfig` with test-sized numbers. Prices come from `settings` (the
+/// default provider's built-in list) unless a test sets `settings.prices`.
 fn test_ui_config() -> UiConfig {
     use std::sync::atomic::AtomicU8;
     use std::sync::Arc;
 
     UiConfig {
-        model: "m0".into(),
-        theme: "Rainbow".into(),
-        ascii: false,
-        ctx_limit: 128_000,
-        price_in: 0.0,
-        price_out: 0.0,
-        price_cached_in: None,
-        price_currency: crate::money::Currency::default(),
-        cost_known: true,
+        // Built explicitly, so no test depends on the TERM it runs under.
+        term: test_term(),
         perm: Arc::new(AtomicU8::new(0)),
-        settings: crate::config::Config::default(),
+        // An unknown model: the table's conservative 128k window.
+        settings: crate::config::Config { model: "m0".into(), theme: "Rainbow".into(), ..Default::default() },
     }
 }
 

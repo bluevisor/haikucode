@@ -45,10 +45,10 @@ pub(super) fn sessions_subcommand(args: &[String], json: bool) -> i32 {
 pub(super) fn model_subcommand(cfg: &Config, arg: Option<String>) {
     let http = api::agent_http();
     if let Some(id) = arg {
-        let mut c = cfg.clone();
-        c.model = id.clone();
-        c.persist_model();
-        println!("model set to {id}");
+        match Config::persist_patch(&config::ConfigPatch::Model(id.clone())) {
+            Ok(()) => println!("model set to {id}"),
+            Err(e) => eprintln!("could not save the model: {e:#}"),
+        }
         return;
     }
     if !cfg.has_credentials() {
@@ -74,10 +74,10 @@ pub(super) fn model_subcommand(cfg: &Config, arg: Option<String>) {
                 Ok(n) if n >= 1 && n <= ids.len() => ids[n - 1].clone(),
                 _ => sel.to_string(),
             };
-            let mut c = cfg.clone();
-            c.model = chosen.clone();
-            c.persist_model();
-            println!("model set to {chosen}");
+            match Config::persist_patch(&config::ConfigPatch::Model(chosen.clone())) {
+                Ok(()) => println!("model set to {chosen}"),
+                Err(e) => eprintln!("could not save the model: {e:#}"),
+            }
         }
         Ok(_) => println!("provider returned no models."),
         Err(e) => eprintln!("could not fetch models: {e}"),

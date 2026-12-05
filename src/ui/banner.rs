@@ -3,16 +3,10 @@
 //! render the same layout identically.
 
 use super::palette::{self};
-use super::types::{BannerColor, Kind, TLine};
+use super::types::{BannerColor, Kind, TLine, TermCaps};
 
-/// Names the OS it's running on.
-pub const TAGLINE: &str = if cfg!(target_os = "macos") {
-    "an agentic coding CLI for macOS"
-} else if cfg!(target_os = "linux") {
-    "an agentic coding CLI for Linux"
-} else {
-    "an agentic coding CLI for Haiku"
-};
+/// Names the OS it's running on (see `platform::caps`).
+pub const TAGLINE: &str = crate::platform::current().tagline;
 
 /// 3x5 block glyphs for "HAIKU CODE" (the blank is the word gap). Drawn with
 /// half blocks, two pixel rows per text row, the logo is 37x3 cells; adding a
@@ -29,11 +23,6 @@ const ART_GLYPHS: [&[&str; 5]; 10] = [
     &["## ", "# #", "# #", "# #", "## "], // D
     &["###", "#  ", "## ", "#  ", "###"], // E
 ];
-
-/// Whether the Unicode logo is drawn with `▀`/`▄` half blocks. Haiku Terminal's
-/// default font has no block elements and its fallback glyphs are wider than a
-/// cell, so there the logo stays one background-colored cell per pixel.
-pub const HALF_BLOCKS: bool = !cfg!(target_os = "haiku");
 
 /// The glyph table as a grid of cells, one column between glyphs.
 fn art_cells() -> Vec<Vec<bool>> {
@@ -116,8 +105,10 @@ fn ascii_shadow_row() -> String {
 }
 
 /// The HAIKU CODE art for `w` columns, or the name spelled out when it won't
-/// fit, and whether it's half blocks (two pixel rows per line).
-fn banner_art(w: usize, ascii: bool) -> (Vec<String>, bool) {
+/// fit, and whether it's half blocks (two pixel rows per line). `half_blocks`
+/// is the terminal's say (`TermCaps::half_blocks`): without them the logo is
+/// one background-colored cell per pixel.
+fn banner_art(w: usize, ascii: bool, half_blocks: bool) -> (Vec<String>, bool) {
     if w < art_cells()[0].len() {
         (vec!["H A I K U   C O D E".to_string()], false)
     } else if ascii {
@@ -126,7 +117,7 @@ fn banner_art(w: usize, ascii: bool) -> (Vec<String>, bool) {
         (art, false)
     } else if w >= HEAVY_MIN_WIDTH {
         (art_heavy(), false)
-    } else if HALF_BLOCKS {
+    } else if half_blocks {
         (art_half(), true)
     } else {
         (art_glyphs('█'), false)
@@ -151,12 +142,13 @@ pub struct BLine {
 
 /// Build the launch banner as structured lines: centered block art, a version
 /// + tagline, and a bordered SYSTEM panel wrapping the status lines.
-pub fn banner_lines(w: usize, ascii: bool, status: &[String]) -> Vec<BLine> {
+pub fn banner_lines(w: usize, term: &TermCaps, status: &[String]) -> Vec<BLine> {
+    let ascii = term.ascii;
     let center = |s: &str| {
         let pad = " ".repeat(w.saturating_sub(s.chars().count()) / 2);
         format!("{pad}{s}")
     };
-    let (art, half) = banner_art(w, ascii);
+    let (art, half) = banner_art(w, ascii, term.half_blocks);
     let artw = art.iter().map(|l| l.chars().count()).max().unwrap_or(0);
     let art_pad = " ".repeat(w.saturating_sub(artw) / 2);
 
@@ -203,16 +195,16 @@ pub fn banner_lines(w: usize, ascii: bool, status: &[String]) -> Vec<BLine> {
 
 /// ANSI-colored banner for the `--banner` flag (a preview of the launch screen).
 pub fn banner_ansi(width: u16, ascii: bool, theme: &str, status: &[String]) -> String {
-    use super::types::is_16color_terminal;
-
+    // A one-shot print outside the TUI: its terminal is detected here.
+    let term = TermCaps { ascii, ..TermCaps::detect() };
     let p = palette::palette_by_name(theme);
     let w = (width as usize).saturating_sub(4).max(8);
-    let sixteen = is_16color_terminal();
+    let sixteen = term.colors16;
     let rainbow = if sixteen { palette::APPLE_RAINBOW_16 } else { palette::APPLE_RAINBOW };
     let reset = "\x1b[0m";
 
     let mut out = String::new();
-    for bl in banner_lines(w, ascii, status) {
+    for bl in banner_lines(w, &term, status) {
         let text = match bl.role {
             // Same logo as the TUI (see helpers::art_spans): half blocks with
             // the lower pixel row's color, or reverse-video spaces.
@@ -264,7 +256,8 @@ pub fn push_banner_transcript(
     status: Vec<String>,
 ) {
     let w = (width as usize).saturating_sub(4).max(8);
-    for bl in banner_lines(w, ascii, &status) {
+    let term = TermCaps { ascii, ..TermCaps::detect() };
+    for bl in banner_lines(w, &term, &status) {
         let color = match bl.role {
             BRole::Art(i, half) => Some(BannerColor::Rainbow(i, half)),
             BRole::Version | BRole::Data => Some(BannerColor::Accent),
@@ -293,25 +286,27 @@ mod tests {
     /// on Haiku, where block glyphs smear).
     #[test]
     fn the_logo_is_small() {
-        let (art, half) = banner_art(76, false);
-        assert!(art.iter().all(|l| l.chars().count() <= 37), "{art:?}");
-        assert_eq!((art.len(), half), if HALF_BLOCKS { (3, true) } else { (5, false) }, "{art:?}");
-        assert!(art[0].contains('█'), "{art:?}");
+        for half_blocks in [true, false] {
+            let (art, half) = banner_art(76, false, half_blocks);
+            assert!(art.iter().all(|l| l.chars().count() <= 37), "{art:?}");
+            assert_eq!((art.len(), half), if half_blocks { (3, true) } else { (5, false) }, "{art:?}");
+            assert!(art[0].contains('█'), "{art:?}");
+        }
     }
 
     /// Very wide terminals get the big double-width logo with its drop shadow.
     #[test]
     fn very_wide_terminals_get_the_heavy_logo() {
-        let (art, half) = banner_art(HEAVY_MIN_WIDTH, false);
+        let (art, half) = banner_art(HEAVY_MIN_WIDTH, false, true);
         assert!(!half && art.len() == 6 && art.iter().any(|l| l.contains('░')), "{art:?}");
-        assert!(banner_art(HEAVY_MIN_WIDTH - 1, false).0.iter().all(|l| !l.contains('░')));
+        assert!(banner_art(HEAVY_MIN_WIDTH - 1, false, true).0.iter().all(|l| !l.contains('░')));
     }
 
     #[test]
     fn narrow_terminals_fall_back_to_text() {
-        let (ascii, _) = banner_art(HEAVY_MIN_WIDTH, true);
+        let (ascii, _) = banner_art(HEAVY_MIN_WIDTH, true, true);
         assert!(ascii.iter().all(|l| l.is_ascii()) && ascii.last().unwrap().contains('.'), "{ascii:?}");
-        assert_eq!(banner_art(36, false).0, ["H A I K U   C O D E"]);
+        assert_eq!(banner_art(36, false, true).0, ["H A I K U   C O D E"]);
     }
 
     /// A long HW row wraps inside the SYSTEM box instead of running past its
@@ -320,7 +315,8 @@ mod tests {
     fn long_status_rows_wrap_inside_the_box() {
         let hw = "HW   Haiku R1~beta6+development (hrev60295) · aarch64 · 8 cores · MEM 831/16379MB".to_string();
         for w in [40, 60, 76, 120] {
-            let lines = banner_lines(w, false, std::slice::from_ref(&hw));
+            let term = TermCaps::from_env(|k| (k == "TERM").then(|| "xterm".to_string()), crate::platform::Os::Linux);
+            let lines = banner_lines(w, &term, std::slice::from_ref(&hw));
             let boxed: Vec<_> = lines.iter().skip_while(|l| !l.text.contains("SYSTEM")).collect();
             assert!(boxed.iter().all(|l| l.text.chars().count() == w), "w={w}: {:?}", boxed.iter().map(|l| &l.text).collect::<Vec<_>>());
             let data: Vec<_> = boxed.iter().filter(|l| matches!(l.role, BRole::Data)).collect();

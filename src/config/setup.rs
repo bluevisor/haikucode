@@ -98,7 +98,6 @@ pub fn run_setup() -> Result<Config> {
     } else {
         cfg.auth_modes.insert(prov.clone(), method.id().to_string());
     }
-    cfg.sync_auth_mode();
     match method {
         AuthMethod::Api | AuthMethod::Plan => {
             if let Some(url) = key_url(&prov, method == AuthMethod::Plan) {
@@ -184,10 +183,6 @@ pub fn run_setup() -> Result<Config> {
             model: cfg.model.clone(),
         });
     }
-    if !cfg.context_window_explicit {
-        cfg.context_window = known_context_window(&cfg.model);
-    }
-    cfg.sync_prices();
     cfg.save()?;
     println!(
         "\n\x1b[32m✓ {} · {} · {}\x1b[0m  \x1b[2msaved {}\x1b[0m",
@@ -220,10 +215,7 @@ pub fn method_long(provider: &str, m: AuthMethod, cfg: &Config) -> String {
         AuthMethod::Sub if cfg.signed_in(provider) => {
             format!("{} subscription — signed in", crate::auth::sub_label(provider))
         }
-        AuthMethod::Sub => match provider {
-            "openai" => "ChatGPT subscription (Plus / Pro / Business) — sign in in your browser".into(),
-            _ => "subscription — sign in in your browser".into(),
-        },
+        AuthMethod::Sub => format!("{} — sign in in your browser", crate::auth::sub_offer(provider)),
         AuthMethod::Plan => match saved_key {
             Some(t) if cfg.auth_for(provider) == AuthMethod::Plan => {
                 format!("{} — saved key …{t}", coding_plan_label(provider))

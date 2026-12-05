@@ -124,90 +124,81 @@ impl App {
         let _ = h.cmd_tx.send(WorkerCmd::User { text: task_text, images, typed: shown_typed });
     }
 
-    pub(super) fn run_command(&mut self, cmd: &str, h: &Handles) {
-        // `/model ` (trailing space) must not become `SetModel("")` and persist
-        // an empty model name; a blank argument is no argument.
-        let (cmd, _arg) = match cmd.trim().split_once(char::is_whitespace) {
-            Some((c, a)) => (c, Some(a.trim()).filter(|a| !a.is_empty())),
-            None => (cmd.trim(), None),
+    /// Run a `/command` line (without its slash): parse it, then carry out
+    /// what was parsed. The parser decides; this only has effects.
+    pub(super) fn run_command(&mut self, line: &str, h: &Handles) {
+        let custom: Vec<&str> = self.custom_cmds.iter().map(|c| c.name.as_str()).collect();
+        let ctx = CmdCtx {
+            yolo: self.perm() == crate::agent::PERM_AUTO,
+            show_thinking: self.settings.show_thinking,
+            custom: &custom,
         };
+        let cmd = parse_command(line, &ctx);
+        self.apply_command(cmd, h);
+    }
+
+    fn apply_command(&mut self, cmd: Cmd, h: &Handles) {
         match cmd {
-            "model" => {
-                if let Some(arg) = _arg {
-                    let _ = h.cmd_tx.send(WorkerCmd::SetModel(arg.to_string()));
-                } else {
-                    let _ = h.cmd_tx.send(WorkerCmd::ListModels);
-                    self.mode = Mode::Select;
-                }
+            Cmd::Model(Some(id)) => self.patch(ConfigPatch::Model(id), h),
+            Cmd::Model(None) => {
+                let _ = h.cmd_tx.send(WorkerCmd::ListModels);
+                self.mode = Mode::Select;
             }
-            "new" => {
+            Cmd::New => {
                 let _ = h.cmd_tx.send(WorkerCmd::New);
                 self.transcript.clear();
                 self.reset_session_counters();
                 self.dirty();
             }
-            "config" => {
-                self.mode = Mode::Settings { cursor: 0, edit: None };
+            Cmd::Config => self.mode = Mode::Settings { cursor: 0, edit: None },
+            Cmd::Provider(arg) => self.provider_command(arg.as_deref(), h),
+            Cmd::Effort(Some(level)) => {
+                self.set_reasoning(level, h);
+                self.push(Kind::Notice, format!("reasoning effort: {level}"));
             }
-            "provider" => self.provider_command(_arg, h),
-            "effort" => match _arg {
-                Some(a) => {
-                    let level = crate::config::normalize_reasoning(a);
-                    if level == "auto" && !a.eq_ignore_ascii_case("auto") {
-                        self.push(Kind::ErrorK, format!("unknown effort '{a}'"));
-                        self.show_options("/effort");
-                    } else {
-                        self.set_reasoning(&level, h);
-                        self.push(Kind::Notice, format!("reasoning effort: {level}"));
-                    }
-                }
-                None => {
-                    self.push(Kind::Notice, format!("reasoning effort: {}", self.settings.reasoning));
-                    self.show_options("/effort");
-                }
-            },
-            "compact" => {
+            Cmd::Effort(None) => {
+                self.push(Kind::Notice, format!("reasoning effort: {}", self.settings.reasoning));
+                self.show_options("/effort");
+            }
+            Cmd::Compact(focus) => {
                 self.set_busy();
-                let _ = h.cmd_tx.send(WorkerCmd::Compact(_arg.map(|a| a.trim().to_string()).filter(|a| !a.is_empty())));
+                let _ = h.cmd_tx.send(WorkerCmd::Compact(focus));
             }
-            "diff" => self.show_diff(),
-            "undo" => self.undo_checkpoint(h),
-            "rewind" => {
+            Cmd::Diff => self.show_diff(),
+            Cmd::Undo => self.undo_checkpoint(h),
+            Cmd::Rewind => {
                 let _ = h.cmd_tx.send(WorkerCmd::ListTurns);
                 self.mode = Mode::Select;
             }
-            "resume" => match _arg {
-                Some(key) => {
-                    let _ = h.cmd_tx.send(WorkerCmd::Resume(key.to_string()));
-                }
-                None => self.open_session_picker(h),
-            },
-            "rename" => match _arg {
-                Some(name) => {
-                    let _ = h.cmd_tx.send(WorkerCmd::Rename(name.to_string()));
-                }
-                None => self.show_options("/rename"),
-            },
-            "fork" => {
+            Cmd::Resume(Some(key)) => {
+                let _ = h.cmd_tx.send(WorkerCmd::Resume(key));
+            }
+            Cmd::Resume(None) => self.open_session_picker(h),
+            Cmd::Rename(Some(name)) => {
+                let _ = h.cmd_tx.send(WorkerCmd::Rename(name));
+            }
+            Cmd::Rename(None) => self.show_options("/rename"),
+            Cmd::Fork => {
                 let _ = h.cmd_tx.send(WorkerCmd::Fork);
             }
-            "export" => {
-                let _ = h.cmd_tx.send(WorkerCmd::Export(_arg.unwrap_or("").to_string()));
+            Cmd::Export(arg) => {
+                let _ = h.cmd_tx.send(WorkerCmd::Export(arg));
             }
-            "sessions" => {
-                if _arg.is_none() {
+            Cmd::Sessions(arg) => {
+                if arg.is_none() {
                     self.show_options("/sessions");
                 }
-                let _ = h.cmd_tx.send(WorkerCmd::Sessions(_arg.unwrap_or("").to_string()));
+                let _ = h.cmd_tx.send(WorkerCmd::Sessions(arg.unwrap_or_default()));
             }
-            "cost" => {
+            Cmd::Cost => {
                 for line in self.cost_lines() {
                     self.push(Kind::Notice, line);
                 }
             }
-            "status" => self.show_status(),
-            "review" => {
-                let base = _arg.map(str::trim).filter(|a| !a.is_empty()).unwrap_or("the default branch (main or master)");
+            Cmd::Status => self.show_status(),
+            Cmd::Review(base) => {
+                let shown = format!("/review{}", base.as_deref().map(|a| format!(" {a}")).unwrap_or_default());
+                let base = base.as_deref().unwrap_or("the default branch (main or master)");
                 let task = format!(
                     "Review the code changes in this repository like a careful senior engineer. \
                      First run `git status --short` and `git diff` for uncommitted work, then \
@@ -219,153 +210,134 @@ impl App {
                      with a one-line verdict: ship / fix first."
                 );
                 self.push(Kind::Notice, format!("reviewing changes vs {base}…"));
-                let shown = format!("/review{}", _arg.map(|a| format!(" {}", a.trim())).unwrap_or_default());
                 self.send_prompt_as(shown, task, h);
             }
-            "permissions" | "perms" => self.permissions_command(_arg, h),
-            "hooks" => {
+            Cmd::Permissions(p) => self.permissions_command(p, h),
+            Cmd::Trust(arg) => match crate::trust::command(arg.as_deref()) {
+                Ok(m) => {
+                    self.push(Kind::Notice, m);
+                    let _ = h.cmd_tx.send(WorkerCmd::ReloadSettings);
+                }
+                Err(e) => self.push(Kind::ErrorK, e),
+            },
+            Cmd::Hooks => {
                 for line in crate::hooks::Hooks::load().describe() {
                     self.push(Kind::Notice, line);
                 }
             }
-            "commands" | "skills" => {
-                let n = self.reload_custom_commands();
-                if n == 0 {
-                    self.push(
-                        Kind::Notice,
-                        "no custom commands. Add .haikucode/commands/<name>.md (body = prompt, \
-                         $ARGUMENTS = what you type after /name) or ~/config/settings/haikucode/commands/.",
-                    );
-                } else {
-                    self.push(Kind::Notice, format!("{n} custom command(s):"));
-                    let rows: Vec<String> = self
-                        .custom_cmds
-                        .iter()
-                        .map(|c| format!("  /{:<14} {}  ({})", c.name, c.description, c.source.display()))
-                        .collect();
-                    for r in rows {
-                        self.push(Kind::Notice, r);
-                    }
-                }
-            }
-            "reset" => {
+            Cmd::Commands => self.list_custom_commands(),
+            Cmd::Reset => {
                 let _ = h.cmd_tx.send(WorkerCmd::Reset);
                 self.transcript.clear();
                 self.dirty();
             }
-            "auto" | "yolo" => {
-                let on = match _arg.map(str::to_ascii_lowercase).as_deref() {
-                    Some("on") => true,
-                    Some("off") => false,
-                    None => self.perm() != crate::agent::PERM_AUTO,
-                    Some(other) => {
-                        self.push(Kind::ErrorK, format!("unknown option '{other}'"));
-                        self.show_options("/yolo");
-                        return;
-                    }
-                };
+            Cmd::Yolo(on) => {
                 let next = if on { crate::agent::PERM_AUTO } else { crate::agent::PERM_ASK };
-                self.set_perm(next);
+                self.set_perm(next, h);
                 self.push(Kind::Notice, format!("permissions: {}", perm_name(self.perm())));
             }
-            "mcp" => {
-                let _ = h.cmd_tx.send(match _arg {
+            Cmd::Mcp(arg) => {
+                let _ = h.cmd_tx.send(match arg {
                     None => WorkerCmd::ListMcp,
-                    Some(a) => WorkerCmd::Mcp(a.to_string()),
+                    Some(a) => WorkerCmd::Mcp(a),
                 });
             }
-            "memory" => {
-                match crate::tools::load_memory() {
-                    Ok(Some(text)) => self.push(Kind::Notice, format!("memory:\n{text}")),
-                    Ok(None) => self.push(Kind::Notice, String::from("no persistent memory.")),
-                    Err(e) => self.push(Kind::ErrorK, format!("{e}")),
+            Cmd::Memory => self.show_memory(),
+            Cmd::Theme(Some(name)) => {
+                let p = palette_by_name(&name);
+                self.set_palette(p);
+                self.patch(ConfigPatch::Theme(p.name.to_string()), h);
+                self.push(Kind::Notice, format!("theme set to {}", p.name));
+            }
+            Cmd::Theme(None) => {
+                let current = THEMES.iter().position(|&n| n == self.settings.theme).unwrap_or(0);
+                self.preview_theme(current, self.settings.theme.clone());
+            }
+            Cmd::Statusline(None) => self.open_statusline_picker(),
+            Cmd::Statusline(Some(list)) => self.set_statusline(list, h),
+            Cmd::Init => self.init_project(h),
+            Cmd::Update { force } => {
+                self.push(Kind::Notice, "checking GitHub for a newer Haiku Code…");
+                let _ = h.cmd_tx.send(WorkerCmd::Update(force));
+            }
+            Cmd::Thinking(show) => {
+                if show != self.settings.show_thinking {
+                    self.toggle_thinking(h);
                 }
             }
-            "theme" => {
-                if let Some(name) = _arg {
-                    let p = palette_by_name(name);
-                    self.set_palette(p);
-                    crate::config::Config::persist_theme(p.name);
-                    self.push(Kind::Notice, format!("theme set to {}", p.name));
-                } else {
-                    let current = THEMES
-                        .iter()
-                        .position(|&n| n == self.palette.name)
-                        .unwrap_or(0);
-                    self.preview_theme(current, self.palette.name.to_string());
-                }
-            }
-            "statusline" => match _arg.map(str::trim).filter(|a| !a.is_empty()) {
-                None => self.open_statusline_picker(),
-                Some(a) if a.eq_ignore_ascii_case("reset") || a.eq_ignore_ascii_case("default") => {
-                    self.set_statusline(statusline::DEFAULT.iter().map(|s| s.to_string()).collect())
-                }
-                Some(a) => match statusline::parse(a) {
-                    Ok(list) => self.set_statusline(list),
-                    Err(e) => {
-                        self.push(Kind::ErrorK, format!("/statusline: {e}"));
-                        self.show_options("/statusline");
-                    }
-                },
-            },
-            "init" => {
-                self.set_busy();
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                let task = format!(
-                    "Summarise this codebase into a HAIKUCODE.md (or AGENTS.md / CLAUDE.md \
-                     if one already exists) that Haiku Code (a coding agent) can read at \
-                     startup. Include key architecture, conventions, and safety notes. \
-                     Keep it under 300 lines. Use the existing HAIKUCODE.md as a starting \
-                     point if it exists. Working directory: {}",
-                    cwd.display()
-                );
-                let _ = h.cmd_tx.send(WorkerCmd::User { text: task, images: vec![], typed: "/init".into() });
-            }
-            "update" => match _arg {
-                None | Some("--force") => {
-                    self.push(Kind::Notice, "checking GitHub for a newer Haiku Code…");
-                    let _ = h.cmd_tx.send(WorkerCmd::Update(_arg.is_some()));
-                }
-                Some(other) => {
-                    self.push(Kind::ErrorK, format!("unknown option '{other}'"));
-                    self.show_options("/update");
-                }
-            },
-            "thinking" => match _arg.map(str::to_ascii_lowercase).as_deref() {
-                None => self.toggle_thinking(),
-                Some("full" | "on") if !self.show_thinking => self.toggle_thinking(),
-                Some("brief" | "off") if self.show_thinking => self.toggle_thinking(),
-                Some("full" | "on" | "brief" | "off") => {}
-                Some(other) => {
-                    self.push(Kind::ErrorK, format!("unknown option '{other}'"));
-                    self.show_options("/thinking");
-                }
-            },
-            "clear" => {
+            Cmd::Clear => {
                 self.transcript.clear();
                 self.dirty();
             }
-            "help" => self.show_help(),
-            "exit" | "quit" | "q" => self.should_quit = true,
-            _ => {
-                if let Some(c) = self.custom_cmds.iter().find(|c| c.name == cmd) {
-                    let body = crate::commands::expand(&c.body, _arg.unwrap_or(""));
-                    let shown = format!("/{}{}", c.name, _arg.map(|a| format!(" {}", a.trim())).unwrap_or_default());
-                    self.push(Kind::Notice, format!("{shown} → {}", c.source.display()));
-                    self.send_prompt_as(shown, body, h);
-                } else if cmd.starts_with("mcp__") {
-                    // An MCP prompt: the worker fetches it, then hands it back
-                    // (McpPromptReady) to send as an ordinary turn.
-                    self.set_busy();
-                    let _ = h.cmd_tx.send(WorkerCmd::McpPrompt {
-                        name: cmd.to_string(),
-                        args: _arg.unwrap_or("").to_string(),
-                    });
-                } else {
-                    self.push(Kind::ErrorK, format!("unknown command: /{cmd} (try /help)"));
+            Cmd::Help => self.show_help(),
+            Cmd::Exit => self.should_quit = true,
+            Cmd::Custom { name, arg } => {
+                let Some(c) = self.custom_cmds.iter().find(|c| c.name == name) else { return };
+                let body = crate::commands::expand(&c.body, arg.as_deref().unwrap_or(""));
+                let shown = format!("/{}{}", c.name, arg.as_deref().map(|a| format!(" {a}")).unwrap_or_default());
+                self.push(Kind::Notice, format!("{shown} → {}", c.source.display()));
+                self.send_prompt_as(shown, body, h);
+            }
+            Cmd::McpPrompt { name, args } => {
+                // The worker fetches it, then hands it back (McpPromptReady)
+                // to send as an ordinary turn.
+                self.set_busy();
+                let _ = h.cmd_tx.send(WorkerCmd::McpPrompt { name, args });
+            }
+            Cmd::Invalid { msg, options } => {
+                self.push(Kind::ErrorK, msg);
+                if let Some(cmd) = options {
+                    self.show_options(cmd);
                 }
             }
+            Cmd::Unknown(name) => self.push(Kind::ErrorK, format!("unknown command: /{name} (try /help)")),
         }
+    }
+
+    /// `/commands`: re-discover custom commands and list them.
+    fn list_custom_commands(&mut self) {
+        let n = self.reload_custom_commands();
+        if n == 0 {
+            self.push(
+                Kind::Notice,
+                "no custom commands. Add .haikucode/commands/<name>.md (body = prompt, \
+                 $ARGUMENTS = what you type after /name) or ~/config/settings/haikucode/commands/.",
+            );
+        } else {
+            self.push(Kind::Notice, format!("{n} custom command(s):"));
+            let rows: Vec<String> = self
+                .custom_cmds
+                .iter()
+                .map(|c| format!("  /{:<14} {}  ({})", c.name, c.description, c.source.display()))
+                .collect();
+            for r in rows {
+                self.push(Kind::Notice, r);
+            }
+        }
+    }
+
+    /// `/memory`: read and show the persistent memory file.
+    fn show_memory(&mut self) {
+        match crate::tools::load_memory() {
+            Ok(Some(text)) => self.push(Kind::Notice, format!("memory:\n{text}")),
+            Ok(None) => self.push(Kind::Notice, String::from("no persistent memory.")),
+            Err(e) => self.push(Kind::ErrorK, format!("{e}")),
+        }
+    }
+
+    /// `/init`: ask the agent to summarize the working directory.
+    fn init_project(&mut self, h: &Handles) {
+        self.set_busy();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let task = format!(
+            "Summarise this codebase into a HAIKUCODE.md (or AGENTS.md / CLAUDE.md \
+             if one already exists) that Haiku Code (a coding agent) can read at \
+             startup. Include key architecture, conventions, and safety notes. \
+             Keep it under 300 lines. Use the existing HAIKUCODE.md as a starting \
+             point if it exists. Working directory: {}",
+            cwd.display()
+        );
+        let _ = h.cmd_tx.send(WorkerCmd::User { text: task, images: vec![], typed: "/init".into() });
     }
 
     /// `/diff`: everything that changed since this session started — the
@@ -465,46 +437,35 @@ impl App {
         }
     }
 
+    /// Count a usage report, priced at the list in effect when it arrives:
+    /// a later provider, model or currency change never re-prices it, and
+    /// nothing has to remember to "bank" the old price first.
     pub(super) fn add_spent(&mut self, s: money::Spent) {
         self.sess_prompt += s.prompt;
         self.sess_completion += s.completion;
         self.sess_cached += s.cached;
         self.sess_written += s.written;
+        if let Some(p) = self.settings.effective_price_list() {
+            let c = s.cost(p.price_in, p.price_cached(), p.price_out);
+            self.priced_cost = Some(self.priced_cost.unwrap_or(0.0) + c);
+        }
     }
 
     /// Session cost so far, cache hits at the cached-input price; `None` when
     /// the active server's price is unknown (a custom provider without a
-    /// price list) — the cost readout is hidden.
+    /// price list) and nothing earlier was priced — the readout is hidden.
     pub(super) fn session_cost(&self) -> Option<f64> {
-        let live = self.cost_known.then(|| self.unbanked().cost(self.price_in, self.price_cached_in.unwrap_or(self.price_in * 0.1), self.price_out));
-        match live {
-            Some(c) => Some(self.banked_cost + c),
+        match self.settings.effective_price_list() {
+            Some(_) => Some(self.priced_cost.unwrap_or(0.0)),
             // Priced spend from earlier stays visible on an unpriced server.
-            None => (self.banked_cost > 0.0).then_some(self.banked_cost),
+            None => self.priced_cost.filter(|c| *c > 0.0),
         }
     }
 
-    /// Tokens spent since the last bank (see `banked_cost`).
-    fn unbanked(&self) -> money::Spent {
-        money::Spent {
-            prompt: self.sess_prompt.saturating_sub(self.banked_at.prompt),
-            completion: self.sess_completion.saturating_sub(self.banked_at.completion),
-            cached: self.sess_cached.saturating_sub(self.banked_at.cached),
-            written: self.sess_written.saturating_sub(self.banked_at.written),
-        }
-    }
-
-    /// Price the spend so far at the current list before it changes.
-    pub(super) fn bank_cost(&mut self) {
-        if let Some(c) = self.session_cost() {
-            self.banked_cost = c;
-        }
-        self.banked_at = money::Spent {
-            prompt: self.sess_prompt,
-            completion: self.sess_completion,
-            cached: self.sess_cached,
-            written: self.sess_written,
-        };
+    /// The unit the cost readout is quoted in (the effective price list's);
+    /// the account balance carries its own.
+    pub(super) fn price_currency(&self) -> money::Currency {
+        money::Currency::parse(&self.settings.price_currency())
     }
 
     /// `/new` and `/resume` start a new session: its counters start at zero.
@@ -513,21 +474,19 @@ impl App {
         self.sess_completion = 0;
         self.sess_cached = 0;
         self.sess_written = 0;
-        self.banked_cost = 0.0;
-        self.banked_at = money::Spent::default();
+        self.priced_cost = None;
     }
 
     /// Change the reasoning setting: live in the worker, persisted, and shown.
-    pub(super) fn set_reasoning(&mut self, level: &str, h: &Handles) {
-        self.settings.reasoning = level.to_string();
-        let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::Reasoning(level.to_string())));
+    pub(super) fn set_reasoning(&mut self, level: crate::config::Reasoning, h: &Handles) {
+        self.patch(ConfigPatch::Reasoning(level), h);
     }
 
     pub(super) fn cost_lines(&self) -> Vec<String> {
         let tokens = self.sess_prompt + self.sess_completion;
         // A custom server without a price list: the cost is hidden.
         let cost = match self.session_cost() {
-            Some(c) => format!(" · {}", money::fmt_cost_tagged(c, &self.price_currency)),
+            Some(c) => format!(" · {}", money::fmt_cost_tagged(c, &self.price_currency())),
             None => String::new(),
         };
         let mut v = vec![format!(
@@ -568,7 +527,7 @@ impl App {
             format!("Haiku Code {}", env!("CARGO_PKG_VERSION")),
             format!(
                 "model:       {} ({} · {})",
-                self.model_info,
+                self.settings.model,
                 self.settings.provider,
                 crate::config::method_short(&self.settings.provider, self.settings.auth())
             ),
@@ -587,24 +546,19 @@ impl App {
         }
     }
 
-    /// `/permissions [allow|deny <rule> | remove <rule> | reload]`.
-    fn permissions_command(&mut self, arg: Option<&str>, h: &Handles) {
-        let arg = arg.map(str::trim).unwrap_or("");
-        let (verb, rule) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
-        match verb {
-            "" | "list" => {
+    /// `/permissions` (already parsed into a `PermCmd`).
+    fn permissions_command(&mut self, p: PermCmd, h: &Handles) {
+        match p {
+            PermCmd::List => {
                 for line in crate::policy::Policy::load().describe() {
                     self.push(Kind::Notice, line);
                 }
                 self.show_options("/permissions");
             }
-            "allow" | "deny" if !rule.is_empty() => {
-                if crate::policy::Rule::parse(rule).is_none() {
-                    self.push(Kind::ErrorK, format!("bad rule: {rule}"));
-                    return;
-                }
+            PermCmd::Add { allow, rule } => {
+                let verb = if allow { "allow" } else { "deny" };
                 let path = crate::policy::persist_target();
-                match crate::policy::persist_rule(&path, verb, rule) {
+                match crate::policy::persist_rule(&path, verb, &rule) {
                     Ok(()) => {
                         self.push(Kind::Notice, format!("{verb} {rule} → {}", path.display()));
                         let _ = h.cmd_tx.send(WorkerCmd::ReloadSettings);
@@ -612,17 +566,13 @@ impl App {
                     Err(e) => self.push(Kind::ErrorK, format!("could not save: {e}")),
                 }
             }
-            "remove" | "rm" if !rule.is_empty() => {
-                let n = crate::policy::remove_rule(rule);
+            PermCmd::Remove(rule) => {
+                let n = crate::policy::remove_rule(&rule);
                 self.push(Kind::Notice, format!("removed {rule} from {n} file(s)"));
                 let _ = h.cmd_tx.send(WorkerCmd::ReloadSettings);
             }
-            "reload" => {
+            PermCmd::Reload => {
                 let _ = h.cmd_tx.send(WorkerCmd::ReloadSettings);
-            }
-            _ => {
-                self.push(Kind::ErrorK, format!("/permissions {arg}: missing or unknown option"));
-                self.show_options("/permissions");
             }
         }
     }
@@ -643,7 +593,7 @@ impl App {
 
     fn show_help(&mut self) {
         self.push(Kind::Notice, String::from("commands:"));
-        for (name, desc) in SLASH_COMMANDS {
+        for (name, _, desc) in SLASH_COMMANDS {
             self.push(Kind::Notice, format!("  {name:<12} {desc}"));
         }
         if !self.custom_palette.is_empty() {
@@ -679,5 +629,292 @@ impl App {
         self.push(Kind::Notice, String::from("  Ctrl+C      clear the line (twice = quit)"));
         self.push(Kind::Notice, String::from("  Ctrl+L      force clear/repaint"));
         self.push(Kind::Notice, String::from("  Ctrl+T      show full thinking / thoughts and live status"));
+    }
+}
+
+/// What `parse_command` needs to know about the app.
+pub(super) struct CmdCtx<'a> {
+    /// YOLO is on (a bare `/yolo` toggles it off).
+    pub yolo: bool,
+    /// The full-thinking view is on (a bare `/thinking` toggles it).
+    pub show_thinking: bool,
+    /// Custom command names (without the slash).
+    pub custom: &'a [&'a str],
+}
+
+/// `/permissions`, parsed.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum PermCmd {
+    List,
+    Add { allow: bool, rule: String },
+    Remove(String),
+    Reload,
+}
+
+/// A slash command with its arguments checked: everything `run_command`
+/// needs to act, and nothing it has to validate again.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Cmd {
+    /// A model id, or None for the picker.
+    Model(Option<String>),
+    New,
+    Config,
+    Provider(Option<String>),
+    /// A level to set, or None to show the current one.
+    Effort(Option<crate::config::Reasoning>),
+    /// What the summary should keep.
+    Compact(Option<String>),
+    Diff,
+    Undo,
+    Rewind,
+    Resume(Option<String>),
+    Rename(Option<String>),
+    Fork,
+    Export(String),
+    Sessions(Option<String>),
+    Cost,
+    Status,
+    /// The base branch to review against.
+    Review(Option<String>),
+    Permissions(PermCmd),
+    /// `/trust` (approve this repo's widening settings), `/trust off`.
+    Trust(Option<String>),
+    Hooks,
+    Commands,
+    Reset,
+    /// YOLO on or off (a bare `/yolo` is resolved against the current mode).
+    Yolo(bool),
+    Mcp(Option<String>),
+    Memory,
+    Theme(Option<String>),
+    /// Segments to show, or None for the picker.
+    Statusline(Option<Vec<String>>),
+    Init,
+    Update { force: bool },
+    /// Whether the full-thinking view should be on afterwards.
+    Thinking(bool),
+    Clear,
+    Help,
+    Exit,
+    Custom { name: String, arg: Option<String> },
+    McpPrompt { name: String, args: String },
+    /// A known command with an argument it can't take: the error, and the
+    /// command whose options to list under it.
+    Invalid { msg: String, options: Option<&'static str> },
+    Unknown(String),
+}
+
+/// The canonical name (no slash) of a built-in command or alias, from the
+/// `SLASH_COMMANDS` table.
+fn builtin(word: &str) -> Option<&'static str> {
+    let slashed = |n: &str| n.strip_prefix('/') == Some(word);
+    SLASH_COMMANDS
+        .iter()
+        .find(|(name, aliases, _)| slashed(name) || aliases.iter().any(|a| slashed(a)))
+        .map(|(name, _, _)| &name[1..])
+}
+
+/// Parse a `/command` line (without its slash) into what to do (pattern
+/// B): every argument check lives here, every effect in `run_command`.
+/// Built-ins win over custom commands of the same name, then MCP prompts.
+pub(super) fn parse_command(line: &str, ctx: &CmdCtx) -> Cmd {
+    // `/model ` (trailing space) must not become `Model("")` and persist an
+    // empty model name; a blank argument is no argument.
+    let (word, arg) = match line.trim().split_once(char::is_whitespace) {
+        Some((c, a)) => (c, Some(a.trim()).filter(|a| !a.is_empty())),
+        None => (line.trim(), None),
+    };
+    let owned = || arg.map(str::to_string);
+    let unknown_option = |other: &str, cmd: &'static str| Cmd::Invalid { msg: format!("unknown option '{other}'"), options: Some(cmd) };
+    let Some(name) = builtin(word) else {
+        return if ctx.custom.contains(&word) {
+            Cmd::Custom { name: word.to_string(), arg: owned() }
+        } else if word.starts_with("mcp__") {
+            Cmd::McpPrompt { name: word.to_string(), args: arg.unwrap_or("").to_string() }
+        } else {
+            Cmd::Unknown(word.to_string())
+        };
+    };
+    match name {
+        "model" => Cmd::Model(owned()),
+        "new" => Cmd::New,
+        "config" => Cmd::Config,
+        "provider" => Cmd::Provider(owned()),
+        "effort" => match arg {
+            None => Cmd::Effort(None),
+            Some(a) => match crate::config::Reasoning::parse(a) {
+                Some(level) => Cmd::Effort(Some(level)),
+                None => Cmd::Invalid { msg: format!("unknown effort '{a}'"), options: Some("/effort") },
+            },
+        },
+        "compact" => Cmd::Compact(owned()),
+        "diff" => Cmd::Diff,
+        "undo" => Cmd::Undo,
+        "rewind" => Cmd::Rewind,
+        "resume" => Cmd::Resume(owned()),
+        "rename" => Cmd::Rename(owned()),
+        "fork" => Cmd::Fork,
+        "export" => Cmd::Export(arg.unwrap_or("").to_string()),
+        "sessions" => Cmd::Sessions(owned()),
+        "cost" => Cmd::Cost,
+        "status" => Cmd::Status,
+        "review" => Cmd::Review(owned()),
+        "permissions" => parse_permissions(arg.unwrap_or("")),
+        "trust" => Cmd::Trust(owned()),
+        "hooks" => Cmd::Hooks,
+        "commands" => Cmd::Commands,
+        "reset" => Cmd::Reset,
+        "yolo" => match arg.map(str::to_ascii_lowercase).as_deref() {
+            Some("on") => Cmd::Yolo(true),
+            Some("off") => Cmd::Yolo(false),
+            None => Cmd::Yolo(!ctx.yolo),
+            Some(other) => unknown_option(other, "/yolo"),
+        },
+        "mcp" => Cmd::Mcp(owned()),
+        "memory" => Cmd::Memory,
+        "theme" => Cmd::Theme(owned()),
+        "statusline" => match arg {
+            None => Cmd::Statusline(None),
+            Some(a) if a.eq_ignore_ascii_case("reset") || a.eq_ignore_ascii_case("default") => {
+                Cmd::Statusline(Some(statusline::DEFAULT.iter().map(|s| s.to_string()).collect()))
+            }
+            Some(a) => match statusline::parse(a) {
+                Ok(list) => Cmd::Statusline(Some(list)),
+                Err(e) => Cmd::Invalid { msg: format!("/statusline: {e}"), options: Some("/statusline") },
+            },
+        },
+        "init" => Cmd::Init,
+        "update" => match arg {
+            None => Cmd::Update { force: false },
+            Some("--force") => Cmd::Update { force: true },
+            Some(other) => unknown_option(other, "/update"),
+        },
+        "thinking" => match arg.map(str::to_ascii_lowercase).as_deref() {
+            None => Cmd::Thinking(!ctx.show_thinking),
+            Some("full" | "on") => Cmd::Thinking(true),
+            Some("brief" | "off") => Cmd::Thinking(false),
+            Some(other) => unknown_option(other, "/thinking"),
+        },
+        "clear" => Cmd::Clear,
+        "help" => Cmd::Help,
+        "exit" => Cmd::Exit,
+        // A row in SLASH_COMMANDS with no arm here: the drift test fails.
+        _ => Cmd::Unknown(word.to_string()),
+    }
+}
+
+/// `/permissions [list | allow|deny <rule> | remove <rule> | reload]`.
+fn parse_permissions(arg: &str) -> Cmd {
+    let (verb, rule) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
+    let p = match verb {
+        "" | "list" => PermCmd::List,
+        "allow" | "deny" if !rule.is_empty() => {
+            if crate::policy::Rule::parse(rule).is_none() {
+                return Cmd::Invalid { msg: format!("bad rule: {rule}"), options: None };
+            }
+            PermCmd::Add { allow: verb == "allow", rule: rule.to_string() }
+        }
+        "remove" | "rm" if !rule.is_empty() => PermCmd::Remove(rule.to_string()),
+        "reload" => PermCmd::Reload,
+        _ => {
+            return Cmd::Invalid {
+                msg: format!("/permissions {arg}: missing or unknown option"),
+                options: Some("/permissions"),
+            }
+        }
+    };
+    Cmd::Permissions(p)
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    fn ctx() -> CmdCtx<'static> {
+        CmdCtx { yolo: false, show_thinking: false, custom: &["deploy", "model"] }
+    }
+
+    fn parse(line: &str) -> Cmd {
+        parse_command(line, &ctx())
+    }
+
+    /// The palette and the dispatcher can't drift: every listed command and
+    /// alias parses, an alias parses like its command, and anything that
+    /// parses as a built-in has a row (the parser only resolves names
+    /// through the table).
+    #[test]
+    fn every_listed_command_and_alias_parses_and_nothing_else_does() {
+        for (name, aliases, _) in SLASH_COMMANDS {
+            let bare = &name[1..];
+            let cmd = parse(bare);
+            assert!(!matches!(cmd, Cmd::Unknown(_) | Cmd::Custom { .. } | Cmd::McpPrompt { .. }), "{name} → {cmd:?}");
+            for alias in *aliases {
+                assert_eq!(std::mem::discriminant(&parse(&alias[1..])), std::mem::discriminant(&cmd), "{alias} vs {name}");
+            }
+        }
+        // A plausible command that isn't in the table doesn't run.
+        for word in ["trust_me", "settings", "quitt", "yolo2"] {
+            assert_eq!(parse(word), Cmd::Unknown(word.to_string()));
+        }
+        // Names resolve only through the table.
+        assert_eq!(builtin("q"), Some("exit"));
+        assert_eq!(builtin("perms"), Some("permissions"));
+        assert_eq!(builtin("nope"), None);
+    }
+
+    #[test]
+    fn a_blank_argument_is_no_argument() {
+        assert_eq!(parse("model "), Cmd::Model(None));
+        assert_eq!(parse("model   gpt-x  "), Cmd::Model(Some("gpt-x".into())));
+        assert_eq!(parse("  compact  "), Cmd::Compact(None));
+        assert_eq!(parse("review main"), Cmd::Review(Some("main".into())));
+        assert_eq!(parse("export"), Cmd::Export(String::new()));
+    }
+
+    #[test]
+    fn arguments_are_checked_before_anything_runs() {
+        use crate::config::Reasoning;
+        assert_eq!(parse("effort high"), Cmd::Effort(Reasoning::parse("high")));
+        assert!(matches!(parse("effort turbo"), Cmd::Invalid { options: Some("/effort"), .. }));
+        assert_eq!(parse("update"), Cmd::Update { force: false });
+        assert_eq!(parse("update --force"), Cmd::Update { force: true });
+        assert!(matches!(parse("update now"), Cmd::Invalid { options: Some("/update"), .. }));
+        assert_eq!(parse("statusline"), Cmd::Statusline(None));
+        let default: Vec<String> = statusline::DEFAULT.iter().map(|s| s.to_string()).collect();
+        assert_eq!(parse("statusline RESET"), Cmd::Statusline(Some(default)));
+        assert!(matches!(parse("statusline bogus-seg"), Cmd::Invalid { options: Some("/statusline"), .. }));
+        assert!(matches!(parse("permissions allow"), Cmd::Invalid { options: Some("/permissions"), .. }));
+        assert_eq!(parse("perms"), Cmd::Permissions(PermCmd::List));
+        assert_eq!(parse("permissions rm bash(x:*)"), Cmd::Permissions(PermCmd::Remove("bash(x:*)".into())));
+        assert_eq!(
+            parse("permissions deny bash(rm:*)"),
+            Cmd::Permissions(PermCmd::Add { allow: false, rule: "bash(rm:*)".into() })
+        );
+    }
+
+    /// Toggles are resolved against the current state, so the effect is a
+    /// plain "set to".
+    #[test]
+    fn toggles_resolve_against_the_current_state() {
+        let on = CmdCtx { yolo: true, show_thinking: true, custom: &[] };
+        assert_eq!(parse("yolo"), Cmd::Yolo(true));
+        assert_eq!(parse_command("auto", &on), Cmd::Yolo(false));
+        assert_eq!(parse_command("yolo ON", &on), Cmd::Yolo(true));
+        assert_eq!(parse("yolo off"), Cmd::Yolo(false));
+        assert!(matches!(parse("auto maybe"), Cmd::Invalid { options: Some("/yolo"), .. }));
+        assert_eq!(parse("thinking"), Cmd::Thinking(true));
+        assert_eq!(parse_command("thinking", &on), Cmd::Thinking(false));
+        assert_eq!(parse_command("thinking Full", &on), Cmd::Thinking(true));
+        assert_eq!(parse("thinking brief"), Cmd::Thinking(false));
+        assert!(matches!(parse("thinking loud"), Cmd::Invalid { options: Some("/thinking"), .. }));
+    }
+
+    #[test]
+    fn custom_commands_and_mcp_prompts_come_after_the_built_ins() {
+        assert_eq!(parse("deploy prod now"), Cmd::Custom { name: "deploy".into(), arg: Some("prod now".into()) });
+        // A custom command can't shadow a built-in.
+        assert_eq!(parse("model"), Cmd::Model(None));
+        assert_eq!(parse("mcp__srv__p a b"), Cmd::McpPrompt { name: "mcp__srv__p".into(), args: "a b".into() });
+        assert_eq!(parse("frobnicate"), Cmd::Unknown("frobnicate".into()));
     }
 }

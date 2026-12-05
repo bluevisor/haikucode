@@ -2,14 +2,36 @@
 
 use super::*;
 
+/// What to do about a sign-in token that's near expiry, decided from the copy
+/// on disk (read under the config lock) and the one this instance holds.
+#[derive(Debug, PartialEq)]
+pub enum TokenStep {
+    /// Another instance already refreshed it: use the disk copy as is.
+    Adopt(OAuthToken),
+    /// Refresh, starting from this token. The disk copy wins when there is
+    /// one: a provider that rotates refresh tokens has retired ours if
+    /// another instance refreshed with it.
+    RefreshFrom(OAuthToken),
+}
+
+impl TokenStep {
+    pub fn decide(disk: Option<&OAuthToken>, live: &OAuthToken) -> TokenStep {
+        match disk {
+            Some(t) if !t.needs_refresh() => TokenStep::Adopt(t.clone()),
+            Some(t) => TokenStep::RefreshFrom(t.clone()),
+            None => TokenStep::RefreshFrom(live.clone()),
+        }
+    }
+}
+
 impl Config {
     /// Persist one provider's subscription-login token, preserving the rest of
     /// the file. Goes through the lenient loader so a malformed field elsewhere
     /// can't wipe other saved state.
-    pub fn persist_oauth(provider: &str, token: &OAuthToken) {
-        let mut disk = Config::load_disk();
-        disk.oauth.insert(provider.to_string(), token.clone());
-        let _ = disk.save();
+    pub fn persist_oauth(provider: &str, token: &OAuthToken) -> Result<()> {
+        Config::update_disk(|disk| {
+            disk.oauth.insert(provider.to_string(), token.clone());
+        })
     }
 
     /// The active provider's subscription token, if logged in. Consumed by the
@@ -28,17 +50,6 @@ impl Config {
             }
         }
         &self.api_key
-    }
-
-    /// Does this provider accept OpenAI-style `image_url` content parts?
-    /// DeepSeek Flash (V4.1) takes images; V4 Pro and Zhipu are text-only and
-    /// reject the variant. Most others accept it.
-    pub fn supports_images(&self) -> bool {
-        match self.provider.as_str() {
-            "deepseek" => self.model.to_ascii_lowercase().contains("flash"),
-            "zai" => false,
-            _ => true,
-        }
     }
 
     /// Resolve the effective API key for the current provider: its saved key,
@@ -76,11 +87,6 @@ impl Config {
         self.auth_for(&self.provider)
     }
 
-    /// Mirror the active provider's sign-in method into `auth_mode`.
-    pub fn sync_auth_mode(&mut self) {
-        self.auth_mode = self.auth().id().to_string();
-    }
-
     /// Is `provider` signed in with a subscription token?
     pub fn signed_in(&self, provider: &str) -> bool {
         self.oauth.get(provider).is_some_and(|t| !t.access_token.is_empty())
@@ -93,7 +99,7 @@ impl Config {
 
     /// Signed in to OpenAI with ChatGPT: requests go to the Codex backend.
     pub fn chatgpt_sub(&self) -> bool {
-        self.provider == "openai" && self.uses_sub()
+        spec(&self.provider).sub.is_some_and(|s| s.codex_backend) && self.uses_sub()
     }
 
     /// The base URL requests go to: the configured one, except where the

@@ -1,12 +1,13 @@
 //! Images: path detection and base64 data URIs for view_image and @attachments.
 
 use super::expand;
+use super::files::read_regular;
 use std::path::Path;
 
 // ------------------------------------------------------------- images -------
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
-const IMAGE_MAX_BYTES: usize = 5_000_000;
+const IMAGE_MAX_BYTES: u64 = 5_000_000;
 
 pub fn is_image_path(path: &str) -> bool {
     Path::new(path)
@@ -27,10 +28,9 @@ pub fn image_data_uri(path: &str) -> std::result::Result<String, String> {
     if !IMAGE_EXTS.contains(&ext.as_str()) {
         return Err(format!("ERROR: {path} is not a supported image (png/jpg/gif/webp)"));
     }
-    let bytes = std::fs::read(&p).map_err(|e| format!("ERROR: {e}"))?;
-    if bytes.len() > IMAGE_MAX_BYTES {
-        return Err(format!("ERROR: {path} is too large ({} bytes; max 5MB)", bytes.len()));
-    }
+    // The size is checked before reading, not after loading the whole file;
+    // a FIFO or device named *.png is refused instead of hanging.
+    let bytes = read_regular(&p, path, IMAGE_MAX_BYTES, true, "read")?;
     let mime = if ext == "jpg" { "jpeg".to_string() } else { ext };
     Ok(format!("data:image/{mime};base64,{}", base64_encode(&bytes)))
 }
@@ -84,5 +84,25 @@ mod tests {
         assert!(uri.starts_with("data:image/jpeg;base64,/9j/"), "got: {uri}");
         std::fs::remove_file(&dir).ok();
         assert!(image_data_uri("nope.png").unwrap_err().starts_with("ERROR"));
+    }
+
+    /// The 5 MB limit is checked before the file is read, and a FIFO named
+    /// like an image is refused instead of blocking.
+    #[test]
+    #[cfg(unix)]
+    fn oversized_and_special_images_are_refused_up_front() {
+        use crate::tools::files::tests::{mkfifo, within};
+        let dir = std::env::temp_dir().join(format!("haikucode-img-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.png");
+        std::fs::File::create(&big).unwrap().set_len(IMAGE_MAX_BYTES + 1).unwrap();
+        let err = image_data_uri(&big.to_string_lossy()).unwrap_err();
+        assert!(err.contains("too large (5000001 bytes; max 5 MB)"), "{err}");
+        let fifo = dir.join("pipe.png");
+        mkfifo(&fifo);
+        let f = fifo.to_string_lossy().into_owned();
+        assert!(within(move || image_data_uri(&f)).unwrap_err().contains("is a FIFO"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

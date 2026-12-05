@@ -7,6 +7,7 @@
 //! replaces the running one in place. The running copy keeps going; the next
 //! launch is the new version.
 
+use crate::platform::UpdateKind;
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -23,15 +24,15 @@ pub struct Release {
     asset_name: String,
     asset_url: String,
     size: u64,
-    /// Hex SHA-256 from the asset's `digest` ("sha256:…"), when GitHub has one.
+    /// Hex SHA-256 from the asset's `digest` ("sha256:…"). Required by
+    /// `install`; None only if GitHub ever leaves it out.
     sha256: Option<String>,
 }
 
 /// The package architecture this build's release asset carries: `getarch`'s
 /// name, except that the 32-bit build (for the x86 secondary arch of
 /// x86_gcc2h Haiku) ships in an x86_gcc2 package, like HaikuPorts' `_x86` ones.
-#[cfg(target_os = "haiku")]
-fn arch() -> &'static str {
+fn haiku_arch() -> &'static str {
     match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86" => "x86_gcc2",
@@ -43,7 +44,6 @@ fn arch() -> &'static str {
 /// names its release tarball. The release workflow stamps it in at build time
 /// (`HAIKUCODE_ASSET`), since the 32-bit ARM builds (`linux-armv6`/`-armv7`)
 /// share a Rust arch; a local build of a 64-bit target works it out.
-#[cfg(not(target_os = "haiku"))]
 fn platform() -> Option<&'static str> {
     if let Some(p) = option_env!("HAIKUCODE_ASSET") {
         return Some(p);
@@ -59,10 +59,10 @@ fn platform() -> Option<&'static str> {
 
 /// The end of this build's release asset name.
 fn asset_suffix() -> Option<String> {
-    #[cfg(target_os = "haiku")]
-    return Some(format!("-{}.hpkg", arch()));
-    #[cfg(not(target_os = "haiku"))]
-    return platform().map(|p| format!("-{p}.tar.gz"));
+    match crate::platform::current().update {
+        UpdateKind::HaikuPackage => Some(format!("-{}.hpkg", haiku_arch())),
+        UpdateKind::Tarball => platform().map(|p| format!("-{p}.tar.gz")),
+    }
 }
 
 /// `0.1.10` > `0.1.9`; a leading `v` and any `-suffix` are ignored.
@@ -140,7 +140,7 @@ fn replaceable_exe() -> Result<PathBuf> {
         .and_then(|p| p.canonicalize())
         .context("can't locate the running haikucode")?;
     let s = exe.to_string_lossy();
-    if cfg!(target_os = "haiku") {
+    if crate::platform::current().update == UpdateKind::HaikuPackage {
         // A copy installed system-wide (pkgman/HaikuDepot) isn't ours to swap.
         if !exe.starts_with(home().join("config")) {
             bail!("this haikucode ({s}) isn't the ~/config package; update it with pkgman");
@@ -157,17 +157,20 @@ fn replaceable_exe() -> Result<PathBuf> {
 pub fn install(http: &ureq::Agent, rel: &Release, note: &dyn Fn(String)) -> Result<String> {
     let exe = replaceable_exe()?;
     note(format!("downloading {} ({} KB)…", rel.asset_name, rel.size / 1024));
+    // GitHub publishes a SHA-256 for every release asset (every Haiku Code
+    // release has one), so a missing digest means the release info isn't
+    // what we expect: refuse rather than install unverified bytes.
+    let Some(want) = &rel.sha256 else {
+        bail!("release {} publishes no SHA-256 for {}; not installed", rel.version, rel.asset_name);
+    };
     let bytes = download(http, &rel.asset_url, rel.size)?;
-    if let Some(want) = &rel.sha256 {
-        let got = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
-        if &got != want {
-            bail!("checksum mismatch for {} (got {got}, release says {want}); not installed", rel.asset_name);
-        }
+    let got = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+    if &got != want {
+        bail!("checksum mismatch for {} (got {got}, release says {want}); not installed", rel.asset_name);
     }
-    if cfg!(target_os = "haiku") {
-        install_package(rel, &bytes)
-    } else {
-        install_binary(rel, &bytes, &exe)
+    match crate::platform::current().update {
+        UpdateKind::HaikuPackage => install_package(rel, &bytes),
+        UpdateKind::Tarball => install_binary(rel, &bytes, &exe),
     }
 }
 
@@ -176,46 +179,44 @@ pub fn install(http: &ureq::Agent, rel: &Release, note: &dyn Fn(String)) -> Resu
 /// process keeps its old inode).
 fn install_binary(rel: &Release, tarball: &[u8], exe: &Path) -> Result<String> {
     let dir = exe.parent().ok_or_else(|| anyhow!("{} has no directory", exe.display()))?;
-    let work = std::env::temp_dir().join(format!("haikucode-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).context("create temp dir")?;
+    // Stage beside the target, not in /tmp: a predictable /tmp name could be
+    // planted by another local user before we create it, and a rename across
+    // filesystems would fail anyway. Created 0700 and never reused, so the
+    // directory is ours alone.
+    let work = dir.join(format!(".haikucode-update-{}", std::process::id()));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&work).map_err(|e| {
+            anyhow!("can't stage the update in {} ({e}); reinstall haikucode somewhere you own, such as ~/.local/bin", dir.display())
+        })?;
+    }
     let result = (|| {
         let tgz = work.join(&rel.asset_name);
         std::fs::write(&tgz, tarball).context("write download")?;
-        let out = std::process::Command::new("tar")
-            .arg("-xzf")
-            .arg(&tgz)
-            .arg("-C")
-            .arg(&work)
-            .arg("haikucode")
-            .output()
-            .context("run tar")?;
-        if !out.status.success() {
-            bail!("unpacking {} failed: {}", rel.asset_name, String::from_utf8_lossy(&out.stderr).trim());
+        let mut tar = std::process::Command::new("tar");
+        tar.arg("-xzf").arg(&tgz).arg("-C").arg(&work).arg("haikucode");
+        let out = crate::proc::run(&mut tar, Duration::from_secs(60), 64 * 1024, None).context("run tar")?;
+        if out.code() != Some(0) {
+            let why = match out.end {
+                crate::proc::End::Exited(_) => out.stderr.text().trim().to_string(),
+                _ => "tar timed out".to_string(),
+            };
+            bail!("unpacking {} failed: {why}", rel.asset_name);
         }
-        // Stage beside the target: a rename across filesystems would fail.
-        let staged = dir.join(format!(".haikucode.new.{}", std::process::id()));
-        std::fs::copy(work.join("haikucode"), &staged).map_err(|e| {
-            anyhow!("can't write to {} ({e}); reinstall haikucode somewhere you own, such as ~/.local/bin", dir.display())
-        })?;
-        let swap = (|| {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).context("chmod")?;
-            let ran = std::process::Command::new(&staged).arg("--version").output();
-            match ran {
-                Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).contains(&rel.version) => {}
-                Ok(o) => bail!(
-                    "the downloaded build didn't run here ({}); not installed",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                ),
-                Err(e) => bail!("the downloaded build didn't run here ({e}); not installed"),
+        let staged = work.join("haikucode");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).context("chmod")?;
+        let mut version = std::process::Command::new(&staged);
+        version.arg("--version");
+        match crate::proc::run(&mut version, Duration::from_secs(10), 64 * 1024, None) {
+            Ok(o) if o.code() == Some(0) && o.stdout.text().contains(&rel.version) => {}
+            Ok(o) if o.end == crate::proc::End::TimedOut => {
+                bail!("the downloaded build didn't run here (it hung on --version); not installed")
             }
-            std::fs::rename(&staged, exe).with_context(|| format!("replace {}", exe.display()))
-        })();
-        if swap.is_err() {
-            let _ = std::fs::remove_file(&staged);
+            Ok(o) => bail!("the downloaded build didn't run here ({}); not installed", o.stderr.text().trim()),
+            Err(e) => bail!("the downloaded build didn't run here ({e}); not installed"),
         }
-        swap
+        std::fs::rename(&staged, exe).with_context(|| format!("replace {}", exe.display()))
     })();
     let _ = std::fs::remove_dir_all(&work);
     result?;
@@ -328,5 +329,55 @@ mod tests {
     fn digest_hex_matches_a_known_sha256() {
         let d = ring::digest::digest(&ring::digest::SHA256, b"abc");
         assert_eq!(hex(d.as_ref()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    fn fake_release(dir: &Path, version: &str) -> (Release, Vec<u8>) {
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("haikucode"), format!("#!/bin/sh\necho haikucode {version}\n")).unwrap();
+        let tgz = dir.join("release.tar.gz");
+        let ok = std::process::Command::new("tar").arg("-czf").arg(&tgz).arg("-C").arg(&src).arg("haikucode").status().unwrap();
+        assert!(ok.success());
+        let rel = Release {
+            version: version.into(),
+            asset_name: "haikucode-test.tar.gz".into(),
+            asset_url: String::new(),
+            size: 0,
+            sha256: None,
+        };
+        (rel, std::fs::read(&tgz).unwrap())
+    }
+
+    /// The tarball is staged in a fresh 0700 directory beside the binary,
+    /// never a reused one, and the swap leaves nothing behind.
+    #[test]
+    fn binary_install_stages_privately_beside_the_exe() {
+        let dir = std::env::temp_dir().join(format!("haikucode-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("haikucode");
+        std::fs::write(&exe, "old").unwrap();
+        let (rel, tgz) = fake_release(&dir, "9.9.9");
+
+        // A directory already sitting at the staging name is refused, not reused.
+        let planted = bin.join(format!(".haikucode-update-{}", std::process::id()));
+        std::fs::create_dir(&planted).unwrap();
+        assert!(install_binary(&rel, &tgz, &exe).is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        std::fs::remove_dir(&planted).unwrap();
+
+        let msg = install_binary(&rel, &tgz, &exe).unwrap();
+        assert!(msg.contains("9.9.9"), "{msg}");
+        assert!(std::fs::read_to_string(&exe).unwrap().contains("echo haikucode 9.9.9"));
+        let left: Vec<_> = std::fs::read_dir(&bin).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from("haikucode")], "staging cleaned up");
+
+        // A build that reports another version is not installed.
+        let (rel2, tgz2) = fake_release(&dir.join("other"), "1.0.0");
+        let rel2 = Release { version: "2.0.0".into(), ..rel2 };
+        assert!(install_binary(&rel2, &tgz2, &exe).is_err());
+        assert!(std::fs::read_to_string(&exe).unwrap().contains("9.9.9"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

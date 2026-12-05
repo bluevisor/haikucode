@@ -18,7 +18,7 @@
 //! every field can be overridden at runtime via env vars (see `provider`) so a
 //! breakage is fixable without a recompile.
 
-use crate::config::OAuthToken;
+use crate::config::{now_unix, OAuthToken};
 use anyhow::{anyhow, bail, Result};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -45,29 +45,26 @@ pub struct OAuthProvider {
     pub token_extra: Vec<(String, String)>,
 }
 
-/// Built-in defaults, overridable via `HAIKUCODE_OAUTH_<PROVIDER>_<FIELD>` env vars
-/// (e.g. `HAIKUCODE_OAUTH_ANTHROPIC_CLIENT_ID`). Returns None for providers that
-/// don't support subscription login (every provider but openai: API key only).
+/// The provider's OAuth registration from its `ProviderSpec::sub` row,
+/// overridable via `HAIKUCODE_OAUTH_<PROVIDER>_<FIELD>` env vars (e.g.
+/// `HAIKUCODE_OAUTH_OPENAI_CLIENT_ID`). None for providers without a
+/// subscription sign-in (every preset but openai: API key only).
 pub fn provider(name: &str) -> Option<OAuthProvider> {
-    let mut p = match name {
-        "openai" => OAuthProvider {
-            key: "openai".into(),
-            label: "ChatGPT".into(),
-            auth_url: "https://auth.openai.com/oauth/authorize".into(),
-            token_url: "https://auth.openai.com/oauth/token".into(),
-            // Codex CLI's public client id.
-            client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
-            client_secret: String::new(),
-            scope: "openid profile email offline_access".into(),
-            redirect_port: 1455,
-            redirect_path: "/auth/callback".into(),
-            extra: vec![
-                ("prompt".into(), "login".into()),
-                ("id_token_add_organizations".into(), "true".into()),
-            ],
-            token_extra: vec![],
-        },
-        _ => return None,
+    let sub = crate::config::spec(name).sub?;
+    let o = sub.oauth;
+    let pair = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+    let mut p = OAuthProvider {
+        key: name.into(),
+        label: sub.label.into(),
+        auth_url: o.auth_url.into(),
+        token_url: o.token_url.into(),
+        client_id: o.client_id.into(),
+        client_secret: String::new(),
+        scope: o.scope.into(),
+        redirect_port: o.redirect_port,
+        redirect_path: o.redirect_path.into(),
+        extra: o.extra.iter().map(pair).collect(),
+        token_extra: vec![],
     };
     // Env overrides keep reverse-engineered constants fixable without a rebuild.
     let up = name.to_uppercase();
@@ -86,21 +83,23 @@ pub fn provider(name: &str) -> Option<OAuthProvider> {
     Some(p)
 }
 
-/// Provider keys that support subscription login, for help text / completion.
-pub fn supported() -> &'static [&'static str] {
-    &["openai"]
-}
-
 /// Can `name` sign in with a subscription instead of an API key?
 pub fn sub_supported(name: &str) -> bool {
-    supported().contains(&name)
+    crate::config::spec(name).sub.is_some()
 }
 
 /// What the subscription sign-in is called for `name`, for the UI.
 pub fn sub_label(name: &str) -> &'static str {
-    match name {
-        "openai" => "ChatGPT",
-        _ => "subscription",
+    crate::config::spec(name).sub.map_or("subscription", |s| s.label)
+}
+
+/// The sign-in row's text for a provider not yet signed in, e.g. "ChatGPT
+/// subscription (Plus / Pro / Business)": one wording for the TUI and the
+/// first-run wizard.
+pub fn sub_offer(name: &str) -> String {
+    match crate::config::spec(name).sub {
+        Some(s) => format!("{} subscription{}", s.label, s.plans.map(|p| format!(" ({p})")).unwrap_or_default()),
+        None => "subscription".into(),
     }
 }
 
@@ -255,7 +254,7 @@ fn post_token(url: &str, form: &[(&str, &str)]) -> Result<OAuthToken> {
     }
     let refresh = v.get("refresh_token").and_then(|x| x.as_str()).unwrap_or_default();
     let expires_in = v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(0);
-    let expires_at = if expires_in > 0 { now_unix() + expires_in } else { 0 };
+    let expires_at = (expires_in > 0).then(|| now_unix() + expires_in);
     // OpenAI returns the ChatGPT account id inside the id_token JWT claims; other
     // providers may expose it directly. Best-effort — empty when absent.
     let account_id = v
@@ -307,9 +306,7 @@ fn wait_for_code(listener: &TcpListener, expect_state: &str, cancel: &std::sync:
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_request_head(&mut stream, Duration::from_secs(5));
                 let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
                 let params = parse_query(target);
                 let (msg, result) = if let Some(err) = params.iter().find(|(k, _)| k == "error") {
@@ -337,6 +334,31 @@ fn wait_for_code(listener: &TcpListener, expect_state: &str, cancel: &std::sync:
     }
 }
 
+/// The request line and headers of one HTTP request on `stream`: read until
+/// the blank line, at most 8 KB, giving up after `timeout`. The accepted socket
+/// needs this care twice over: on macOS it inherits the listener's
+/// O_NONBLOCK, so a read before the browser's bytes land returned nothing and
+/// the callback was lost; and a browser preconnect that never sends a request
+/// used to block the one read forever, past the 5-minute deadline and Esc.
+fn read_request_head(stream: &mut std::net::TcpStream, timeout: Duration) -> String {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut head = Vec::new();
+    let mut buf = [0u8; 2048];
+    while head.len() < 8192 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf) {
+            // A signal (the terminal's resize, SIGWINCH) interrupts the
+            // read; that isn't the browser hanging up.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => break,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    head.truncate(8192);
+    String::from_utf8_lossy(&head).into_owned()
+}
+
 fn write_http(stream: &mut std::net::TcpStream, body: &str) -> std::io::Result<()> {
     let html = format!(
         "<!doctype html><html><head><meta charset=utf-8><title>haikucode</title></head>\
@@ -357,43 +379,25 @@ fn write_http(stream: &mut std::net::TcpStream, body: &str) -> std::io::Result<(
 fn open_browser(url: &str) {
     // An override for headless boxes and tests: the command gets the URL as
     // its last argument (e.g. HAIKUCODE_BROWSER="curl -sL -o /dev/null").
+    // Reaped when it exits (`spawn_reaped`), so no zombie per sign-in.
     if let Ok(cmd) = std::env::var("HAIKUCODE_BROWSER") {
         if !cmd.trim().is_empty() {
-            let _ = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("{cmd} \"$1\""))
-                .arg("sh")
-                .arg(url)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("-c").arg(format!("{cmd} \"$1\"")).arg("sh").arg(url);
+            let _ = crate::proc::spawn_reaped(&mut sh);
             return;
         }
     }
-    // Haiku's `open` hands a URL to the preferred browser, like macOS's.
-    #[cfg(any(target_os = "macos", target_os = "haiku"))]
-    let prog = "open";
-    #[cfg(target_os = "windows")]
-    let prog = "explorer";
-    #[cfg(not(any(target_os = "macos", target_os = "haiku", target_os = "windows")))]
-    let prog = "xdg-open";
-    let _ = std::process::Command::new(prog)
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    // Which program opens a URL is the platform table's call.
+    if let Some(prog) = crate::platform::current().opener {
+        let _ = crate::proc::spawn_reaped(std::process::Command::new(prog).arg(url));
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Self-contained primitives (no crates): time, RNG, base64url, SHA-256, pct.
+// Self-contained primitives (no crates): RNG, base64url, SHA-256, pct.
 // ---------------------------------------------------------------------------
 
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 /// `len` random bytes, base64url-encoded (no padding). Uses the OS CSPRNG.
 fn rand_b64url(len: usize) -> String {
@@ -605,6 +609,46 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The redirect's bytes may land after accept (and in pieces): the
+    /// listener is non-blocking, which the accepted socket inherits on
+    /// macOS, and a single early read used to come back empty.
+    #[test]
+    fn request_head_waits_for_late_bytes_and_a_silent_socket_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            c.write_all(b"GET /callback?code=abc&state=s HTTP/1.1\r\nHost: x\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            c.write_all(b"\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let head = read_request_head(&mut stream, Duration::from_secs(5));
+        assert!(head.starts_with("GET /callback?code=abc&state=s "), "{head:?}");
+        assert!(head.ends_with("\r\n\r\n"), "{head:?}");
+        client.join().unwrap();
+
+        // A preconnect that never sends anything gives up instead of hanging.
+        let _idle = std::net::TcpStream::connect(addr).unwrap();
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let t = Instant::now();
+        assert_eq!(read_request_head(&mut stream, Duration::from_millis(200)), "");
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn sha256_known_vectors() {

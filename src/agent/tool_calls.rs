@@ -4,8 +4,8 @@
 use super::{preview, ApprovalResponse, UiEvent, Worker, PERM_AUTO, PERM_PLAN};
 use crate::api::{self, AccumCall, Message};
 use crate::hooks::Outcome;
-use crate::policy::Decision;
 use crate::tools;
+use crate::tools::spec::{self, Effect, Gate, Mode, Target};
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
@@ -46,6 +46,8 @@ impl Worker {
             calls.push((call, early));
         }
         let http = &self.http;
+        let search_key = self.deepseek_search_key();
+        let search_key = search_key.as_deref();
         let mut ran: Vec<Option<String>> = vec![None; calls.len()];
         // Bounded fan-out: a Pi Zero has one core and 512 MB.
         let todo: Vec<usize> = (0..calls.len()).filter(|&k| calls[k].1.is_none()).collect();
@@ -56,7 +58,7 @@ impl Worker {
                     .map(|&k| {
                         let (call, _) = &calls[k];
                         let args = call.args.as_ref().unwrap_or(&Value::Null);
-                        (k, sc.spawn(move || run_readonly(http, &call.name, args)))
+                        (k, sc.spawn(move || run_readonly(http, &call.name, args, search_key)))
                     })
                     .collect();
                 handles
@@ -102,7 +104,7 @@ impl Worker {
         if self.recent_calls.len() > 32 {
             self.recent_calls.remove(0);
         }
-        if repeated && name != "bash_output" && name != "ask_user" {
+        if repeated && !spec::find(name).is_some_and(|s| s.repeat_exempt) {
             return Some(format!(
                 "ERROR: `{name}` was just called twice with these exact arguments and the result \
                  will not change. Do not repeat it. Try a different approach (other arguments, \
@@ -118,43 +120,31 @@ impl Worker {
         None
     }
 
-    /// What a permission rule's pattern is matched against for this call.
-    fn policy_targets(name: &str, args: &Value) -> Vec<String> {
-        let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string);
-        match name {
-            "bash" => s("command").into_iter().collect(),
-            "read_file" | "write_file" | "edit_file" | "list_files" => s("path").into_iter().collect(),
-            "multi_edit" => args
-                .get("edits")
-                .and_then(|e| e.as_array())
-                .map(|a| a.iter().filter_map(|e| e.get("path").and_then(|p| p.as_str()).map(str::to_string)).collect())
-                .unwrap_or_default(),
-            "grep" => s("path").into_iter().collect(),
-            "glob" => s("pattern").into_iter().collect(),
-            "web_fetch" => s("url").into_iter().collect(),
-            "web_search" => s("query").into_iter().collect(),
-            "skill" => s("name").into_iter().collect(),
-            _ => Vec::new(),
-        }
-    }
-
     fn run_tool(&mut self, name: &str, args: &Value) -> String {
-        let decision = match self.pre_tool(name, args) {
-            Ok(d) => d,
+        let gate = match self.pre_tool(name, args) {
+            Ok(g) => g,
             Err(r) => {
                 self.result_event(&r);
                 return r;
             }
         };
-        let targets = Self::policy_targets(name, args);
-        let result = self.run_tool_inner(name, args, &decision, targets.first().map(String::as_str).unwrap_or(""));
+        let targets = policy_targets(name, args);
+        let result = self.run_tool_inner(name, args, gate == Gate::Ask, targets.first().map(String::as_str).unwrap_or(""));
         self.post_tool(name, args, result)
     }
 
-    /// PreToolUse hooks (which may veto) and the permission rules. Err is the
-    /// refusal to return as the call's result; deny rules are absolute, so
-    /// they hold in YOLO mode too.
-    fn pre_tool(&mut self, name: &str, args: &Value) -> Result<Decision, String> {
+    fn mode(&self) -> Mode {
+        match self.perm.load(Ordering::Relaxed) {
+            PERM_AUTO => Mode::Yolo,
+            PERM_PLAN => Mode::Plan,
+            _ => Mode::Ask,
+        }
+    }
+
+    /// PreToolUse hooks (which may veto), then the one permission decision
+    /// (`spec::gate`: rules, plan mode, approval). Err is the refusal to
+    /// return as the call's result; Ok says whether to ask first.
+    fn pre_tool(&mut self, name: &str, args: &Value) -> Result<Gate, String> {
         if self.hooks.has("PreToolUse") {
             match self.hooks.run("PreToolUse", name, &serde_json::json!({ "tool_input": args })) {
                 Outcome::Block(reason) => return Err(format!("DENIED by PreToolUse hook: {reason}")),
@@ -164,13 +154,19 @@ impl Worker {
                 _ => {}
             }
         }
-        let targets = Self::policy_targets(name, args);
+        let targets = policy_targets(name, args);
         let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
-        match self.policy.check(name, &target_refs) {
-            Decision::Deny(rule) => Err(format!(
-                "DENIED by permission rule `{rule}` (see /permissions). Do not retry this call."
-            )),
-            d => Ok(d),
+        let decision = self.policy.check(name, &target_refs, &crate::policy::PathEnv::current());
+        // MCP tools carry the server's read-only hint instead of a row; an
+        // unknown tool errors out when run, but a deny rule still names it.
+        let (effect, mcp_read_only) = match spec::find(name) {
+            Some(t) => (t.effect, None),
+            None if self.mcp.handles(name) => (Effect::Mutating, Some(self.mcp.is_read_only(name))),
+            None => (Effect::ReadOnly, None),
+        };
+        match spec::gate(self.mode(), effect, mcp_read_only, &decision) {
+            Gate::Refuse(r) => Err(r.message()),
+            g => Ok(g),
         }
     }
 
@@ -191,24 +187,22 @@ impl Worker {
         result
     }
 
-    fn run_tool_inner(&mut self, name: &str, args: &Value, decision: &Decision, target: &str) -> String {
+    /// The DeepSeek chat key, when DeepSeek is the provider: DeepSeek web
+    /// search reuses it. Taken from this worker's config, the one in effect,
+    /// not re-read from disk inside the search.
+    fn deepseek_search_key(&self) -> Option<String> {
+        (self.cfg.provider == "deepseek" && !self.cfg.api_key.trim().is_empty()).then(|| self.cfg.api_key.clone())
+    }
+
+    /// Run one call the gate let through. `ask`: show the preview and get the
+    /// user's yes first. Each arm owns only its preview and prompt text.
+    fn run_tool_inner(&mut self, name: &str, args: &Value, ask: bool, target: &str) -> String {
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
-        // An allow rule stands in for the user's "yes".
-        let pre_approved = matches!(decision, Decision::Allow(_));
-        // Plan mode: refuse mutating tools and ask the model to plan instead.
-        if self.perm.load(Ordering::Relaxed) == PERM_PLAN
-            && matches!(name, "bash" | "write_file" | "edit_file" | "multi_edit" | "bash_kill")
-        {
-            let r = "[plan mode] Not executed. haikucode is in read-only plan mode — \
-                     describe the change you'd make; the user will switch off plan mode to apply it."
-                .to_string();
-            self.result_event(&r);
-            return r;
-        }
         match name {
             n if parallel_safe(n) => {
-                let r = run_readonly(&self.http, n, args);
+                let key = self.deepseek_search_key();
+                let r = run_readonly(&self.http, n, args, key.as_deref());
                 self.result_event(&r);
                 r
             }
@@ -277,9 +271,9 @@ impl Worker {
             "bash" => {
                 let cmd = s("command");
                 let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
-                let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(120);
+                let timeout = bash_timeout(args);
                 let desc = if background { format!("run in background: {cmd}") } else { format!("run: {cmd}") };
-                if !pre_approved && !self.approve(&desc, Some(crate::policy::suggest_rule("bash", cmd))) {
+                if ask && !self.approve(&desc, Some(crate::policy::suggest_rule("bash", cmd))) {
                     let r = "DENIED by user.".to_string();
                     self.result_event(&r);
                     return r;
@@ -305,10 +299,18 @@ impl Worker {
             "write_file" => {
                 let path = s("path");
                 let content = s("content");
-                let (diff, existed) = tools::write_preview(path, content);
+                // A target write_file would refuse is refused before the
+                // prompt, not after the user said yes.
+                let (diff, existed) = match tools::write_preview(path, content) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.result_event(&e);
+                        return e;
+                    }
+                };
                 let _ = self.ui.send(UiEvent::Diff(diff));
                 let verb = if existed { "overwrite" } else { "create" };
-                if !pre_approved
+                if ask
                     && !self.approve(
                         &format!("{verb} {path} ({} bytes)", content.len()),
                         Some(crate::policy::suggest_rule("write_file", path)),
@@ -327,7 +329,7 @@ impl Worker {
             }
             "edit_file" => {
                 let a = |keys: &[&str]| str_arg(args, keys).unwrap_or("");
-                let path = a(&["path", "file_path"]);
+                let path = a(spec::EDIT_PATH);
                 match tools::edit_preview(path, a(&["old_text", "old_string"]), a(&["new_text", "new_string"])) {
                     tools::EditPreview::Err(e) => {
                         self.result_event(&e);
@@ -335,7 +337,7 @@ impl Worker {
                     }
                     tools::EditPreview::Ok { diff, new_content } => {
                         let _ = self.ui.send(UiEvent::Diff(diff));
-                        if !pre_approved
+                        if ask
                             && !self.approve(&format!("edit {path}"), Some(crate::policy::suggest_rule("edit_file", path)))
                         {
                             let r = "DENIED by user.".to_string();
@@ -368,7 +370,7 @@ impl Worker {
                     Ok(plan) => {
                         let _ = self.ui.send(UiEvent::Diff(plan.diff));
                         let paths: Vec<String> = plan.files.iter().map(|(p, _)| p.clone()).collect();
-                        if !pre_approved
+                        if ask
                             && !self.approve(
                                 &format!("apply {} edits across {} file(s)", edits.len(), paths.len()),
                                 Some(crate::policy::suggest_rule("multi_edit", target)),
@@ -406,18 +408,9 @@ impl Worker {
                 }
             }
             other if self.mcp.handles(other) => {
-                // MCP tools can have side effects; gate them like bash unless
-                // auto-approve is on. Plan mode can't tell read from write, so
-                // it blocks them all — except the resource tools, which only read.
-                let read_only = self.mcp.is_read_only(other);
-                if self.perm.load(Ordering::Relaxed) == PERM_PLAN && !read_only {
-                    let r = "[plan mode] Not executed. haikucode is in read-only plan mode — \
-                             MCP tools may have side effects."
-                        .to_string();
-                    self.result_event(&r);
-                    return r;
-                }
-                if !pre_approved && !read_only && !self.approve(&format!("call MCP tool {other}"), Some(other.to_string())) {
+                // The gate treats MCP tools like bash unless the server marks
+                // them read-only (the resource tools).
+                if ask && !self.approve(&format!("call MCP tool {other}"), Some(other.to_string())) {
                     let r = "DENIED by user.".to_string();
                     self.result_event(&r);
                     return r;
@@ -447,7 +440,7 @@ impl Worker {
     }
 
     fn result_event(&self, result: &str) {
-        let ok = !result.starts_with("ERROR") && !result.starts_with("DENIED");
+        let ok = spec::succeeded(result);
         let _ = self.ui.send(UiEvent::ToolResult { ok, preview: preview(result, 12) });
     }
 
@@ -480,14 +473,8 @@ impl Worker {
                 true
             }
             Ok(ApprovalResponse::Rule(rule)) => {
-                let path = crate::policy::persist_target();
-                match crate::policy::persist_rule(&path, "allow", &rule) {
-                    Ok(()) => {
-                        if let Some(r) = crate::policy::Rule::parse(&rule) {
-                            if !self.policy.allow.contains(&r) {
-                                self.policy.allow.push(r);
-                            }
-                        }
+                match self.policy.remember_allow(&rule) {
+                    Ok(path) => {
                         let _ = self.ui.send(UiEvent::Notice(format!(
                             "won't ask again for {rule} (saved to {})",
                             path.display()
@@ -520,13 +507,10 @@ impl Call {
     fn new(c: &AccumCall, idx: usize) -> Call {
         let raw = if c.args.trim().is_empty() { "{}".to_string() } else { c.args.clone() };
         let args: Option<Value> = serde_json::from_str(&raw).ok();
+        let keys = spec::find(&c.name).map_or(spec::GENERIC_SUMMARY, |t| t.summary);
         let summary = args
             .as_ref()
-            .and_then(|a| {
-                ["command", "path", "pattern", "note", "query", "url", "question", "description", "name"]
-                    .iter()
-                    .find_map(|k| a.get(*k).and_then(|v| v.as_str()))
-            })
+            .and_then(|a| keys.iter().find_map(|k| a.get(*k).and_then(|v| v.as_str())))
             .unwrap_or("")
             .to_string();
         Call {
@@ -539,15 +523,59 @@ impl Call {
     }
 }
 
+/// The longest a foreground bash call may run. Generous on purpose (a full
+/// build on a Pi takes many minutes); it exists because the model's number
+/// reaches `Instant + Duration`, which panics on overflow after the command
+/// has started — leaving its process group running unkilled.
+const BASH_TIMEOUT_MAX: u64 = 3600;
+
+/// Seconds for a foreground bash call: the model's `timeout` (default 120,
+/// a float accepted), held to 1..=BASH_TIMEOUT_MAX.
+fn bash_timeout(args: &Value) -> u64 {
+    let t = args.get("timeout").and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
+    t.unwrap_or(120).clamp(1, BASH_TIMEOUT_MAX)
+}
+
 /// Read-only tools that need no approval, prompt or worker state, so several
 /// from one response can run side by side.
 pub(super) fn parallel_safe(name: &str) -> bool {
-    matches!(name, "read_file" | "list_files" | "grep" | "glob" | "web_fetch" | "web_search" | "recall" | "skill")
+    spec::find(name).is_some_and(|t| t.parallel)
+}
+
+/// What a permission rule's pattern is matched against for this call: the
+/// argument the tool will actually use, so no spelling slips past a deny rule.
+fn policy_targets(name: &str, args: &Value) -> Vec<String> {
+    let target = spec::find(name).map_or(Target::None, |t| t.target);
+    match target {
+        Target::None => Vec::new(),
+        Target::Command(k) | Target::Text(k) => str_arg(args, &[k]).map(str::to_string).into_iter().collect(),
+        Target::Path(keys) => str_arg(args, keys).map(str::to_string).into_iter().collect(),
+        Target::EditPaths => edit_paths(args),
+    }
+}
+
+/// Every path a multi_edit call would touch, resolved the way the tool
+/// resolves them (inherited and top-level paths included). Arguments that
+/// don't parse touch nothing — the tool refuses them — so fall back to every
+/// path spelled anywhere in the call.
+fn edit_paths(args: &Value) -> Vec<String> {
+    let mut paths: Vec<String> = match parse_edits(args) {
+        Ok(edits) => edits.into_iter().map(|e| e.path).collect(),
+        Err(_) => {
+            let edits = args.get("edits").and_then(|e| e.as_array()).map(Vec::as_slice).unwrap_or_default();
+            std::iter::once(args).chain(edits).filter_map(|v| str_arg(v, spec::EDIT_PATH)).map(str::to_string).collect()
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|p| seen.insert(p.clone()));
+    paths
 }
 
 /// The read-only tools' own work, free of the worker so a batch can run on
 /// threads. Also the sequential path for these tools, so both behave alike.
-fn run_readonly(http: &ureq::Agent, name: &str, args: &Value) -> String {
+/// `search_key`: the chat key DeepSeek web search may reuse (see
+/// `Worker::deepseek_search_key`), handed in rather than read from disk.
+fn run_readonly(http: &ureq::Agent, name: &str, args: &Value, search_key: Option<&str>) -> String {
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
     match name {
         "read_file" => tools::read_file(
@@ -563,7 +591,7 @@ fn run_readonly(http: &ureq::Agent, name: &str, args: &Value) -> String {
         ),
         "glob" => tools::glob_search(s("pattern")),
         "web_fetch" => tools::web_fetch(http, s("url")),
-        "web_search" => tools::web_search(http, s("query")),
+        "web_search" => tools::web_search(http, s("query"), search_key),
         "recall" => tools::recall(args.get("query").and_then(|v| v.as_str())),
         "skill" => crate::commands::skill_tool(s("name")),
         _ => format!("ERROR: {name} is not a read-only tool"),
@@ -635,6 +663,59 @@ mod tests {
         let s = json!({"path": "x", "edits": "[{\"old_text\":\"a\",\"new_text\":\"b\"}]"});
         assert_eq!(parse_edits(&s).unwrap().len(), 1);
         assert!(parse_edits(&json!({"edits": []})).is_err());
+    }
+
+    /// A deny rule must see the path the tool will write, whichever spelling
+    /// carried it: edit_file's `file_path`, and multi_edit's top-level or
+    /// inherited `path` used to reach the tool without ever being checked.
+    #[test]
+    fn rule_targets_are_the_paths_the_tools_use() {
+        use serde_json::json;
+        let p = crate::policy::Policy {
+            allow: Vec::new(),
+            deny: vec![
+                crate::policy::Rule::parse("edit_file(secrets/**)").unwrap(),
+                crate::policy::Rule::parse("multi_edit(secrets/**)").unwrap(),
+            ],
+        };
+        let denied = |name: &str, args: Value| {
+            let t = policy_targets(name, &args);
+            let refs: Vec<&str> = t.iter().map(String::as_str).collect();
+            let env = crate::policy::PathEnv { cwd: "/w".into(), home: None };
+            matches!(p.check(name, &refs, &env), crate::policy::Decision::Deny(_))
+        };
+        assert!(denied("edit_file", json!({"file_path": "secrets/k", "old_string": "a", "new_string": "b"})));
+        assert!(denied("multi_edit", json!({"path": "secrets/k", "edits": [{"old_text": "a", "new_text": "b"}]})));
+        assert!(denied("multi_edit", json!({"edits": [
+            {"path": "ok.rs", "old_text": "a", "new_text": "b"},
+            {"file_path": "secrets/k", "old_text": "a", "new_text": "b"},
+        ]})));
+        assert!(!denied("multi_edit", json!({"path": "ok.rs", "edits": [{"old_text": "a", "new_text": "b"}]})));
+        assert_eq!(
+            edit_paths(&json!({"path": "a", "edits": [{"old_text": "x", "new_text": "y"}, {"path": "a", "old_text": "z", "new_text": "w"}]})),
+            ["a"],
+            "one entry per file"
+        );
+        assert_eq!(policy_targets("bash", &json!({"command": "ls"})), ["ls"]);
+        assert!(policy_targets("todo", &json!({"items": []})).is_empty());
+    }
+
+    #[test]
+    fn bash_timeouts_are_clamped_before_they_reach_the_clock() {
+        use serde_json::json;
+        let t = |v: Value| bash_timeout(&json!({"command": "x", "timeout": v}));
+        assert_eq!(bash_timeout(&json!({"command": "x"})), 120);
+        assert_eq!(t(json!(30)), 30);
+        assert_eq!(t(json!(u64::MAX)), BASH_TIMEOUT_MAX, "used to overflow Instant + Duration and panic");
+        assert_eq!(t(json!(1e300)), BASH_TIMEOUT_MAX);
+        assert_eq!(t(json!(0)), 1);
+        assert_eq!(t(json!(-5)), 1);
+        assert_eq!(t(json!(90.5)), 90);
+        assert_eq!(t(json!("soon")), 120);
+        let spec = crate::api::tools_spec_with(&[]);
+        let bash = spec.as_array().unwrap().iter().find(|t| t["function"]["name"] == "bash").unwrap();
+        let desc = bash["function"]["parameters"]["properties"]["timeout"]["description"].as_str().unwrap();
+        assert!(desc.contains(&format!("max {BASH_TIMEOUT_MAX}")), "the advertised limit matches: {desc}");
     }
 
     #[test]

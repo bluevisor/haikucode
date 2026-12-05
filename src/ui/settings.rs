@@ -1,5 +1,29 @@
 use super::*;
 
+/// The `/config` context-window entry: "auto" (or blank, or 0) unpins it, a
+/// positive number of tokens pins it; anything else is refused (`None`).
+pub(super) fn context_window_setting(s: &str) -> Option<Option<std::num::NonZeroU32>> {
+    let s = s.trim().replace(['_', ','], "");
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Some(None);
+    }
+    s.parse::<u32>().ok().map(std::num::NonZeroU32::new)
+}
+
+/// The `/config` max-tool-calls entry: "auto" (or blank, or 0) is no limit
+/// of the user's own, a positive number of rounds is one; anything else is
+/// refused (`None`) rather than read as auto.
+pub(super) fn max_tool_calls_setting(s: &str) -> Option<Option<std::num::NonZeroU32>> {
+    let s = s.trim().replace(['_', ','], "");
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Some(None);
+    }
+    if !s.chars().all(|c| c.is_ascii_digit()) || s.parse::<u32>().is_err() {
+        return None;
+    }
+    Some(std::num::NonZeroU32::new(helpers::parse_max_tool_calls(&s)))
+}
+
 impl App {
     pub(super) fn preview_theme(&mut self, idx: usize, prev: String) {
         self.set_palette(palette_by_name(THEMES[idx]));
@@ -7,10 +31,10 @@ impl App {
     }
 
     /// Commit the theme at `idx`: persist it and close the picker.
-    fn commit_theme(&mut self, idx: usize) {
+    fn commit_theme(&mut self, idx: usize, h: &Handles) {
         let name = THEMES[idx];
         self.set_palette(palette_by_name(name));
-        crate::config::Config::persist_theme(name);
+        self.patch(ConfigPatch::Theme(name.to_string()), h);
         self.push(Kind::Notice, format!("theme set to {name}"));
         self.mode = Mode::Idle;
     }
@@ -25,7 +49,7 @@ impl App {
             match key.code {
                 KeyCode::Enter => {
                     self.mode = Mode::Settings { cursor: cur, edit: None };
-                    self.commit_setting(SETTING_ROWS[cur], buf, h);
+                    self.commit_setting(SettingRow::at(cur), buf, h);
                 }
                 KeyCode::Esc => self.mode = Mode::Settings { cursor: cur, edit: None },
                 KeyCode::Char('u') if ctrl => {
@@ -43,7 +67,7 @@ impl App {
             }
             return;
         }
-        let n = SETTING_ROWS.len();
+        let n = SettingRow::ALL.len();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.mode = Mode::Settings { cursor: (cur + n - 1) % n, edit: None };
@@ -64,8 +88,8 @@ impl App {
     pub(super) fn activate_setting(&mut self, cur: usize, dir: i32, h: &Handles) {
         let cycle = |i: usize, n: usize| ((i as i32 + dir).rem_euclid(n as i32)) as usize;
         let edit_with = |s: String| Mode::Settings { cursor: cur, edit: Some(s) };
-        match SETTING_ROWS[cur] {
-            0 => {
+        match SettingRow::at(cur) {
+            SettingRow::Provider => {
                 // The presets, then the user's own providers.
                 let choices = self.settings.provider_choices();
                 let i = choices
@@ -76,96 +100,101 @@ impl App {
                 let (p, b, m) = choices[i].clone();
                 self.switch_provider(p, b, m, h);
             }
-            1 => self.mode = edit_with(self.settings.base_url.clone()),
-            2 => self.mode = edit_with(self.settings.model.clone()),
-            3 => self.mode = edit_with(String::new()),
-            4 => {
+            SettingRow::BaseUrl => self.mode = edit_with(self.settings.base_url.clone()),
+            SettingRow::Model => self.mode = edit_with(self.settings.model.clone()),
+            SettingRow::ApiKey => self.mode = edit_with(String::new()),
+            SettingRow::SignIn => {
                 // Sign-in has steps (a key, a browser login, then the
                 // model): run the /provider wizard's for this provider.
                 let p = self.settings.provider.clone();
                 self.setup_provider(&p);
             }
-            5 => {
-                let levels = crate::config::REASONING_LEVELS;
+            SettingRow::Reasoning => {
+                let levels = crate::config::Reasoning::ALL;
                 let i = levels.iter().position(|l| *l == self.settings.reasoning).unwrap_or(0);
                 self.set_reasoning(levels[cycle(i, levels.len())], h);
             }
-            6 => {
+            SettingRow::Permissions => {
                 let next = if dir >= 0 { (self.perm() + 1) % 3 } else { (self.perm() + 2) % 3 };
-                self.set_perm(next);
+                self.set_perm(next, h);
             }
-            7 => {
-                let v = !self.settings.auto_commit;
-                self.settings.auto_commit = v;
-                let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::AutoCommit(v)));
-            }
-            8 => {
+            SettingRow::AutoCommit => self.patch(ConfigPatch::AutoCommit(!self.settings.auto_commit), h),
+            SettingRow::Theme => {
                 let i = THEMES
                     .iter()
-                    .position(|t| *t == self.palette.name)
+                    .position(|t| *t == self.settings.theme)
                     .map(|i| cycle(i, THEMES.len()))
                     .unwrap_or(0);
                 self.set_palette(palette_by_name(THEMES[i]));
-                self.settings.theme = THEMES[i].to_string();
-                Config::persist_theme(THEMES[i]);
+                self.patch(ConfigPatch::Theme(THEMES[i].to_string()), h);
             }
-            9 => self.mode = edit_with(self.ctx_limit.to_string()),
-            10 => self.mode = edit_with(setting_max_tool_calls(self.settings.max_tool_calls)),
+            SettingRow::ContextWindow => self.mode = edit_with(self.ctx_limit.to_string()),
+            SettingRow::MaxToolCalls => self.mode = edit_with(setting_max_tool_calls(self.settings.max_tool_calls.map_or(0, |n| n.get()))),
             // A pick-list, USD first. The currency belongs to the active
             // provider's price list: cycling it relabels the cost, it doesn't
             // convert, and it patches that provider's list (not a global one).
-            11 => {
-                let code = money::cycle_code(&self.settings.price_currency, dir);
+            SettingRow::PriceCurrency => {
+                // No price list (a custom server): the cost is hidden, and
+                // there's nothing whose currency could be relabeled.
+                if self.settings.effective_price_list().is_none() {
+                    let p = self.settings.provider.clone();
+                    self.push(Kind::Notice, format!("{p} has no price list to relabel: set prices.{p} in config.json to show a cost"));
+                    return;
+                }
+                let code = money::cycle_code(&self.settings.price_currency(), dir);
                 self.patch(ConfigPatch::PriceCurrency(code), h);
-                self.sync_prices();
             }
-            _ => {}
         }
     }
 
-    /// Commit a text edit from the `/config` panel. `row` indexes
-    /// `SETTING_LABELS` (not the cursor position).
-    pub(super) fn commit_setting(&mut self, row: usize, val: String, h: &Handles) {
+    /// Commit a text edit from the `/config` panel's `row`.
+    pub(super) fn commit_setting(&mut self, row: SettingRow, val: String, h: &Handles) {
         let val = val.trim().to_string();
         match row {
-            1 => {
+            SettingRow::BaseUrl => {
                 if !val.is_empty() {
-                    let v = val.trim_end_matches('/').to_string();
-                    self.settings.base_url = v.clone();
-                    let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::BaseUrl(v)));
+                    self.patch(ConfigPatch::BaseUrl(val.trim_end_matches('/').to_string()), h);
                 }
             }
-            2 => {
+            SettingRow::Model => {
                 if !val.is_empty() {
-                    self.model_info = val.clone();
-                    let _ = h.cmd_tx.send(WorkerCmd::SetModel(val));
+                    self.patch(ConfigPatch::Model(val), h);
                 }
             }
-            3 => {
+            SettingRow::ApiKey => {
                 // Enter on an empty field used to save an empty key, wiping the
                 // saved one; every later launch then fell into the setup wizard.
                 if val.is_empty() {
                     self.push(Kind::Notice, "api key unchanged".to_string());
                     return;
                 }
-                self.settings.api_key = val.clone();
-                let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::ApiKey(val)));
+                self.patch(ConfigPatch::ApiKey(val), h);
             }
-            9 => {
-                let Ok(v) = val.trim().replace(['_', ','], "").parse::<u32>().map(|n| n.max(1)) else {
-                    self.push(Kind::ErrorK, format!("context window must be a number of tokens; kept {}", self.ctx_limit));
+            SettingRow::ContextWindow => {
+                let Some(v) = context_window_setting(&val) else {
+                    self.push(Kind::ErrorK, format!("context window must be a number of tokens or auto; kept {}", self.ctx_limit));
                     return;
                 };
-                self.settings.set_context_window(v);
-                self.ctx_limit = v;
-                let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::ContextWindow(v)));
+                // The worker announces the window now in effect (ContextLimit).
+                self.patch(ConfigPatch::ContextWindow(v), h);
             }
-            10 => {
-                let v = helpers::parse_max_tool_calls(&val);
-                self.settings.max_tool_calls = v;
-                let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::MaxToolCalls(v)));
+            SettingRow::MaxToolCalls => {
+                // A typo used to parse as 0, which silently meant "auto".
+                let Some(v) = max_tool_calls_setting(&val) else {
+                    let kept = setting_max_tool_calls(self.settings.max_tool_calls.map_or(0, |n| n.get()));
+                    self.push(Kind::ErrorK, format!("max tool calls must be a number of rounds or auto; kept {kept}"));
+                    return;
+                };
+                self.patch(ConfigPatch::MaxToolCalls(v), h);
             }
-            _ => {}
+            // Cycled or wizard rows never open the edit buffer.
+            SettingRow::Provider
+            | SettingRow::SignIn
+            | SettingRow::Reasoning
+            | SettingRow::Permissions
+            | SettingRow::AutoCommit
+            | SettingRow::Theme
+            | SettingRow::PriceCurrency => {}
         }
     }
 
@@ -240,8 +269,8 @@ impl App {
                     None => {}
                 }
                 if let Some(model) = model_pick {
-                    let _ = h.cmd_tx.send(WorkerCmd::SetModel(model.clone()));
-                    if let Some(mut d) = self.wizard.take().filter(|d| d.waiting_models) {
+                    self.patch(ConfigPatch::Model(model.clone()), h);
+                    if let Some(mut d) = self.wizard.take().filter(|d| d.phase == types::DraftPhase::WaitingModels) {
                         d.model = model;
                         self.wizard_done(d, h);
                     }
@@ -300,8 +329,8 @@ impl App {
         let Some(mut d) = self.wizard.take() else { return };
         d.error = None;
         match action {
-            Some(PickAction::Model) if d.waiting_models => self.wizard_done(d, h),
-            Some(PickAction::Auth) if d.adding => {
+            Some(PickAction::Model) if d.phase == types::DraftPhase::WaitingModels => self.wizard_done(d, h),
+            Some(PickAction::Auth) if d.kind.custom() => {
                 self.wizard = Some(d);
                 self.ask(ProviderStep::BaseUrl);
             }
@@ -313,7 +342,7 @@ impl App {
         }
     }
 
-    pub(super) fn on_key_themeselect(&mut self, key: KeyEvent, _h: &Handles) {
+    pub(super) fn on_key_themeselect(&mut self, key: KeyEvent, h: &Handles) {
         let (cursor, prev) = match &self.mode {
             Mode::ThemeSelect { cursor, prev } => (*cursor, prev.clone()),
             _ => return,
@@ -331,40 +360,42 @@ impl App {
                 let idx = (cursor + 1).min(THEMES.len() - 1);
                 self.preview_theme(idx, prev);
             }
-            KeyCode::Enter => self.commit_theme(cursor),
+            KeyCode::Enter => self.commit_theme(cursor, h),
             _ => {}
+        }
+    }
+
+    /// The status row's segments: the picker's live preview while it's
+    /// open, else the saved row (the default when none is saved).
+    pub(super) fn statusline(&self) -> Vec<String> {
+        match &self.mode {
+            Mode::StatuslineSelect { items, .. } => items.iter().filter(|(_, on)| *on).map(|(s, _)| s.clone()).collect(),
+            _ => statusline::effective(&self.settings.statusline),
         }
     }
 
     /// `/statusline` with no argument: the picker, starting from what's shown.
     pub(super) fn open_statusline_picker(&mut self) {
-        self.mode = Mode::StatuslineSelect {
-            cursor: 0,
-            items: statusline::picker_items(&self.statusline),
-            prev: self.statusline.clone(),
-        };
+        self.mode = Mode::StatuslineSelect { cursor: 0, items: statusline::picker_items(&self.statusline()) };
     }
 
     /// Save `segments` (the default row when they equal it) and show them.
-    pub(super) fn set_statusline(&mut self, segments: Vec<String>) {
+    pub(super) fn set_statusline(&mut self, segments: Vec<String>, h: &Handles) {
         let default = segments.iter().map(String::as_str).eq(statusline::DEFAULT.iter().copied());
         let saved = if default { Vec::new() } else { segments.clone() };
-        crate::config::Config::persist_statusline(&saved);
-        self.settings.statusline = saved;
-        self.statusline = segments;
+        self.patch(ConfigPatch::Statusline(saved), h);
         self.clock_min = -1;
-        self.push(Kind::Notice, format!("status bar: {}", self.statusline.join(" ")));
+        self.push(Kind::Notice, format!("status bar: {}", self.statusline().join(" ")));
     }
 
+    /// Esc in the picker: the preview goes, the saved row stays.
     pub(super) fn cancel_statusline(&mut self) {
-        if let Mode::StatuslineSelect { prev, .. } = std::mem::replace(&mut self.mode, Mode::Idle) {
-            self.statusline = prev;
-        }
+        self.mode = Mode::Idle;
     }
 
     /// Up/down move, Space toggles, Shift or Alt+Up/Down (or [ ]) move the
     /// row, Enter saves, Esc restores. The row previews every change.
-    pub(super) fn on_key_statusline(&mut self, key: KeyEvent) {
+    pub(super) fn on_key_statusline(&mut self, key: KeyEvent, h: &Handles) {
         let Mode::StatuslineSelect { cursor, items, .. } = &mut self.mode else { return };
         let n = items.len();
         let shift = key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
@@ -401,26 +432,21 @@ impl App {
             KeyCode::Enter => {
                 let chosen: Vec<String> = items.iter().filter(|(_, on)| *on).map(|(s, _)| s.clone()).collect();
                 self.mode = Mode::Idle;
-                self.set_statusline(chosen);
-                return;
+                self.set_statusline(chosen, h);
             }
-            KeyCode::Esc => {
-                self.cancel_statusline();
-                return;
-            }
-            _ => return,
+            KeyCode::Esc => self.cancel_statusline(),
+            _ => {}
         }
-        self.statusline = items.iter().filter(|(_, on)| *on).map(|(s, _)| s.clone()).collect();
     }
 
     /// Display value for one `/config` row.
-    pub(super) fn setting_value(&self, row: usize) -> String {
+    pub(super) fn setting_value(&self, row: SettingRow) -> String {
         let s = &self.settings;
         match row {
-            0 => s.provider.clone(),
-            1 => s.base_url.clone(),
-            2 => self.model_info.clone(),
-            3 => {
+            SettingRow::Provider => s.provider.clone(),
+            SettingRow::BaseUrl => s.base_url.clone(),
+            SettingRow::Model => s.model.clone(),
+            SettingRow::ApiKey => {
                 if s.api_key.is_empty() {
                     "(not set)".to_string()
                 } else {
@@ -440,7 +466,7 @@ impl App {
                     }
                 }
             }
-            4 => {
+            SettingRow::SignIn => {
                 let how = crate::config::method_short(&s.provider, s.auth());
                 let more = if crate::config::auth_methods(&s.provider).len() > 1 { " (Enter to change)" } else { "" };
                 if s.has_credentials() {
@@ -449,23 +475,26 @@ impl App {
                     format!("{how} — not set up (Enter to set up)")
                 }
             }
-            5 => s.reasoning.clone(),
-            6 => perm_name(self.perm()).to_string(),
-            7 => if s.auto_commit { "on".into() } else { "off".into() },
-            8 => self.palette.name.to_string(),
-            9 => self.ctx_limit.to_string(), // the window in effect (pinned, detected or table)
-            10 => setting_max_tool_calls(s.max_tool_calls),
-            11 => {
+            SettingRow::Reasoning => s.reasoning.to_string(),
+            SettingRow::Permissions => perm_name(self.perm()).to_string(),
+            SettingRow::AutoCommit => if s.auto_commit { "on".into() } else { "off".into() },
+            SettingRow::Theme => s.theme.clone(),
+            // The window in effect (pinned, detected or table).
+            SettingRow::ContextWindow => self.ctx_limit.to_string(),
+            SettingRow::MaxToolCalls => setting_max_tool_calls(s.max_tool_calls.map_or(0, |n| n.get())),
+            SettingRow::PriceCurrency => {
                 // Cycled off USD while the active provider still runs the
-                // built-in (USD-quoted) list: the prices are relabelled, not
+                // built-in (USD-quoted) list: the prices are relabeled, not
                 // converted, so say where the real ones go.
-                if s.price_currency != "USD" && !s.prices.contains_key(&s.provider) {
-                    format!("{} (built-in list is still USD: set prices.{} in config.json)", s.price_currency, s.provider)
+                let currency = s.price_currency();
+                if s.effective_price_list().is_none() {
+                    "— (no price list to relabel)".into()
+                } else if currency != "USD" && !s.prices.contains_key(&s.provider) {
+                    format!("{currency} (built-in list is still USD: set prices.{} in config.json)", s.provider)
                 } else {
-                    s.price_currency.clone()
+                    currency
                 }
             }
-            _ => String::new(),
         }
     }
 }

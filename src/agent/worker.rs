@@ -2,9 +2,10 @@
 
 use super::compact::estimate_tokens;
 use super::session::system_prefix_len;
+use super::turn::suggestion_window;
 use super::{repair_orphans, spend, ApprovalResponse, GenerationStats, Handles, Shared, UiEvent, Worker, WorkerCmd, SESSION_START_TAG};
 use crate::api::{self, Message};
-use crate::config::{Config, ConfigPatch};
+use crate::config::Config;
 use crate::hooks::{Hooks, Outcome};
 use crate::mcp::Mcp;
 use crate::policy::Policy;
@@ -14,12 +15,16 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
+/// `known_window`: the context window already looked up for `cfg`'s model
+/// (the one-shot does it before its first turn), else `None` to detect it in
+/// the background.
 pub fn spawn(
     cfg: Config,
     messages: Vec<Message>,
     perm_start: u8,
     session: Option<PathBuf>,
     ui: Sender<UiEvent>,
+    known_window: Option<u32>,
 ) -> Handles {
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let (appr_tx, appr_rx) = mpsc::channel::<ApprovalResponse>();
@@ -44,6 +49,11 @@ pub fn spawn(
         }
         if !hooks.is_empty() {
             let _ = ui.send(UiEvent::Notice(format!("hooks: {} configured (/hooks)", hooks.hooks.len())));
+        }
+        // The repo's hooks and allow rules that the loads above left out,
+        // before the SessionStart hooks below run without them.
+        if let Some(n) = crate::trust::notice() {
+            let _ = ui.send(UiEvent::Notice(n));
         }
         if cfg.update_check {
             let ui = ui.clone();
@@ -118,7 +128,10 @@ pub fn spawn(
         let _ = w.ui.send(UiEvent::SessionLabel(w.session_label()));
         w.ensure_oauth_fresh(); // keep a resumed subscription login authenticated
         w.refresh_balance(); // initial account balance for the status line
-        w.refresh_context_window(); // refine the ctx window from the provider
+        match known_window {
+            Some(n) => w.seed_context_window(n),
+            None => w.refresh_context_window(), // refine the ctx window from the provider
+        }
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 WorkerCmd::Quit => break,
@@ -201,15 +214,9 @@ pub fn spawn(
                         w.policy.deny.len(),
                         w.hooks.hooks.len()
                     )));
-                }
-                WorkerCmd::SetModel(m) => {
-                    w.cfg.model = m.clone();
-                    w.cfg.sync_active_custom();
-                    w.cfg.sync_prices(); // a model can carry its own prices
-                    w.cfg.persist_model();
-                    w.refresh_context_window(); // new model may have a different window
-                    let _ = w.ui.send(UiEvent::ModelChanged(m.clone()));
-                    let _ = w.ui.send(UiEvent::Notice(format!("model set to {m}")));
+                    if let Some(n) = crate::trust::notice() {
+                        let _ = w.ui.send(UiEvent::Notice(n));
+                    }
                 }
                 WorkerCmd::Login(name) => {
                     w.cancel.store(false, Ordering::Relaxed);
@@ -309,43 +316,23 @@ pub fn spawn(
                     }
                 }
                 WorkerCmd::Patch(p) => {
+                    // The UI has applied the same patch to its copy.
                     w.cfg.apply_patch(&p);
-                    Config::persist_patch(&p);
-                    // Rebuild the system prompt when auto_commit toggles, so the
-                    // model's git-instructions stay in sync with the live config.
-                    if matches!(&p, ConfigPatch::AutoCommit(_)) && !w.messages.is_empty() {
+                    if let Err(e) = Config::persist_patch(&p) {
+                        let _ = w.ui.send(UiEvent::Error(format!("couldn't save the setting: {e:#}")));
+                    }
+                    let fx = p.effects();
+                    if fx.rebuild_system_prompt && !w.messages.is_empty() {
                         w.messages[0] = Message::system(system_prompt(w.cfg.auto_commit));
                     }
-                    // The balance is shown in this currency, and belongs to the
-                    // account the credentials name: re-fetch it.
-                    if matches!(
-                        &p,
-                        ConfigPatch::PriceCurrency(_)
-                            | ConfigPatch::BaseUrl(_)
-                            | ConfigPatch::ApiKey(_)
-                            | ConfigPatch::ProviderKey { .. }
-                            | ConfigPatch::ProviderAuth { .. }
-                            | ConfigPatch::SignOut(_)
-                    ) {
-                        w.refresh_balance();
-                    }
-                    // Another server may serve the same model id with another window.
-                    if matches!(&p, ConfigPatch::BaseUrl(_)) {
-                        w.refresh_context_window();
-                    }
-                    // Provider presets also switch the model; reflect it.
-                    if let ConfigPatch::Provider { model, provider, .. } = &p {
-                        let _ = w.ui.send(UiEvent::ModelChanged(model.clone()));
-                        // Cycling the provider row lands on providers with no
-                        // key; say so now, not as a setup wizard next launch.
-                        let note = if !w.cfg.has_credentials() {
-                            format!("provider set to {provider} (not set up yet: /provider {provider} to sign in)")
-                        } else {
-                            format!("provider set to {provider}")
-                        };
+                    if let Some(note) = p.announcement(&w.cfg) {
                         let _ = w.ui.send(UiEvent::Notice(note));
+                    }
+                    if fx.refresh_balance {
                         w.refresh_balance();
-                        w.refresh_context_window(); // new provider/model window
+                    }
+                    if fx.refresh_context_window {
+                        w.refresh_context_window();
                     }
                 }
                 WorkerCmd::User { text, images, typed } => {
@@ -403,17 +390,8 @@ pub fn spawn(
                         // Only send the last few turns (system prefix + ~6 most recent
                         // messages), plus the suggestion prompt as a user message.
                         let mut suggest_msgs: Vec<Message> = w.messages[..w.system_len].to_vec();
-                        // Pick a window start no earlier than ~6 messages back, then
-                        // skip any leading orphaned `tool` results: an OpenAI-style
-                        // `tool` message with no preceding `tool_calls` inside the
-                        // window makes the API reject the whole request with a 400
-                        // (silently dropped below), so no suggestion would ever show.
-                        let n = w.messages.len();
-                        let mut start = n.saturating_sub(6).max(w.system_len);
-                        while start < n && w.messages[start].role == "tool" {
-                            start += 1;
-                        }
-                        suggest_msgs.extend(w.messages[start..].iter().cloned());
+                        let window = suggestion_window(&w.messages, w.system_len, 6);
+                        suggest_msgs.extend(w.messages[window].iter().cloned());
                         suggest_msgs.push(Message::user(
                             "Based on the conversation above, suggest ONE short follow-up \
                              prompt the user might want to ask next. Reply with ONLY the \

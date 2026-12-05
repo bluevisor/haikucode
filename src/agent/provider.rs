@@ -2,7 +2,7 @@
 
 use super::{UiEvent, Worker};
 use crate::api;
-use crate::config::Config;
+use crate::config::{Config, OAuthToken, TokenStep};
 use std::sync::atomic::Ordering;
 
 impl Worker {
@@ -22,7 +22,7 @@ impl Worker {
                 // An account billed in another currency (DeepSeek's China
                 // region is CNY) shows in the status line's currency at the
                 // day's rate; unconverted (and tagged) if the rate is missing.
-                let want = crate::money::Currency::parse(&cfg.price_currency);
+                let want = crate::money::Currency::parse(&cfg.price_currency());
                 let b = if b.currency == want {
                     b
                 } else {
@@ -60,7 +60,9 @@ impl Worker {
         match login.finish_or_cancel(&self.cancel) {
             Ok(token) => {
                 self.cfg.oauth.insert(name.to_string(), token.clone());
-                Config::persist_oauth(name, &token);
+                if let Err(e) = Config::persist_oauth(name, &token) {
+                    let _ = self.ui.send(UiEvent::Error(format!("signed in, but couldn't save the sign-in: {e:#}")));
+                }
                 let _ = self.ui.send(UiEvent::SignedIn { provider: name.to_string(), token });
             }
             Err(e) => fail(self, e.to_string()),
@@ -69,16 +71,35 @@ impl Worker {
 
     /// Refresh the active provider's subscription token if it's near expiry, so
     /// a resumed session stays authenticated. Best-effort and synchronous.
+    ///
+    /// The refresh runs under the config lock, against the token on disk: two
+    /// instances refreshing at once used to both spend the same refresh token
+    /// (a provider that rotates them rejects the second) and then race to
+    /// write. Now the second one finds the first's fresh token and adopts it.
     pub(super) fn ensure_oauth_fresh(&mut self) {
         let name = self.cfg.provider.clone();
-        let Some(token) = self.cfg.oauth.get(&name).cloned() else { return };
-        if !token.needs_refresh() {
+        let Some(live) = self.cfg.oauth.get(&name).cloned() else { return };
+        if !live.needs_refresh() {
             return;
         }
         let Some(p) = crate::auth::provider(&name) else { return };
-        if let Ok(fresh) = crate::auth::refresh(&p, &token) {
-            self.cfg.oauth.insert(name.clone(), fresh.clone());
-            Config::persist_oauth(&name, &fresh);
+        // Set inside the lock, so a token refreshed but not saved still serves
+        // this instance.
+        let mut got: Option<OAuthToken> = None;
+        let saved = Config::update_disk(|disk| match TokenStep::decide(disk.oauth.get(&name), &live) {
+            TokenStep::Adopt(t) => got = Some(t),
+            TokenStep::RefreshFrom(base) => {
+                if let Ok(fresh) = crate::auth::refresh(&p, &base) {
+                    disk.oauth.insert(name.clone(), fresh.clone());
+                    got = Some(fresh);
+                }
+            }
+        });
+        if let Some(t) = got {
+            self.cfg.oauth.insert(name.clone(), t);
+        }
+        if let Err(e) = saved {
+            let _ = self.ui.send(UiEvent::Error(format!("couldn't save the refreshed {name} sign-in: {e:#}")));
         }
     }
 }

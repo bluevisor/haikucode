@@ -83,6 +83,43 @@ fn stream_error(kind: &str, message: &str) -> anyhow::Error {
     HttpStatus { code, retry_after: None, detail: message.to_string() }.into()
 }
 
+/// Stream items keyed by a server-chosen index (a tool call's `index`, a
+/// content block's, an output item's). A Vec indexed by it directly would
+/// let one bogus index (~4e9) allocate until the process aborts — an OOM
+/// can't be caught — so items are stored only as they arrive.
+pub(crate) struct ByIndex<T>(Vec<(u64, T)>);
+
+impl<T> Default for ByIndex<T> {
+    fn default() -> Self {
+        ByIndex(Vec::new())
+    }
+}
+
+impl<T: Default> ByIndex<T> {
+    /// The item at `idx`, created empty on first use.
+    pub(crate) fn at(&mut self, idx: u64) -> &mut T {
+        let i = match self.0.iter().position(|(k, _)| *k == idx) {
+            Some(i) => i,
+            None => {
+                self.0.push((idx, T::default()));
+                self.0.len() - 1
+            }
+        };
+        &mut self.0[i].1
+    }
+
+    /// The item at `idx`, if one has arrived.
+    pub(crate) fn get_mut(&mut self, idx: u64) -> Option<&mut T> {
+        self.0.iter_mut().find(|(k, _)| *k == idx).map(|(_, v)| v)
+    }
+
+    /// Every item, in index order.
+    pub(crate) fn into_sorted(mut self) -> Vec<T> {
+        self.0.sort_by_key(|(k, _)| *k);
+        self.0.into_iter().map(|(_, v)| v).collect()
+    }
+}
+
 // ---------------------------------------------------------------- Messages
 
 /// The Messages request body for `messages`: system prompts lifted into
@@ -194,7 +231,7 @@ pub(crate) fn anthropic_body(cfg: &Config, messages: &[Message], tools: Option<&
         "off" => body["output_config"] = json!({"effort": "low"}),
         level => {
             body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
-            body["output_config"] = json!({"effort": anthropic_effort(&cfg.model, level)});
+            body["output_config"] = json!({"effort": cfg.caps().effort.claude(level)});
         }
     }
     body
@@ -204,9 +241,9 @@ pub(crate) fn anthropic_body(cfg: &Config, messages: &[Message], tools: Option<&
 /// the content blocks to replay next turn.
 #[derive(Default)]
 pub(crate) struct AnthropicAcc {
-    blocks: Vec<Value>,
-    /// Raw `input_json_delta` text per tool_use block, by block index.
-    args: Vec<String>,
+    /// Content blocks by block index, each with its raw `input_json_delta`
+    /// text (tool_use blocks only).
+    blocks: ByIndex<(Value, String)>,
     content: String,
     usage: Usage,
     stop_reason: Option<String>,
@@ -221,18 +258,12 @@ impl AnthropicAcc {
         on_content: &mut dyn FnMut(&str),
         on_reasoning: &mut dyn FnMut(&str),
     ) -> Result<bool> {
-        let idx = ev["index"].as_u64().unwrap_or(0) as usize;
+        let idx = ev["index"].as_u64().unwrap_or(0);
         match ev["type"].as_str().unwrap_or("") {
             "message_start" => self.read_usage(&ev["message"]["usage"]),
-            "content_block_start" => {
-                if self.blocks.len() <= idx {
-                    self.blocks.resize(idx + 1, Value::Null);
-                    self.args.resize(idx + 1, String::new());
-                }
-                self.blocks[idx] = ev["content_block"].clone();
-            }
+            "content_block_start" => self.blocks.at(idx).0 = ev["content_block"].clone(),
             "content_block_delta" => {
-                let Some(block) = self.blocks.get_mut(idx) else { return Ok(false) };
+                let Some((block, args)) = self.blocks.get_mut(idx) else { return Ok(false) };
                 let d = &ev["delta"];
                 let append = |block: &mut Value, key: &str, piece: &str| {
                     let cur = block[key].as_str().unwrap_or("").to_string();
@@ -253,14 +284,14 @@ impl AnthropicAcc {
                         self.guard.feed(t)?;
                     }
                     "signature_delta" => append(block, "signature", d["signature"].as_str().unwrap_or("")),
-                    "input_json_delta" => self.args[idx].push_str(d["partial_json"].as_str().unwrap_or("")),
+                    "input_json_delta" => args.push_str(d["partial_json"].as_str().unwrap_or("")),
                     _ => {}
                 }
             }
             "content_block_stop" => {
-                if let Some(block) = self.blocks.get_mut(idx) {
+                if let Some((block, args)) = self.blocks.get_mut(idx) {
                     if block["type"] == "tool_use" {
-                        if let Ok(input) = serde_json::from_str::<Value>(&self.args[idx]) {
+                        if let Ok(input) = serde_json::from_str::<Value>(args) {
                             block["input"] = input;
                         }
                     }
@@ -309,10 +340,9 @@ impl AnthropicAcc {
             on_content(note);
             self.content.push_str(note);
         }
-        let calls: Vec<AccumCall> = self
-            .blocks
+        let blocks = self.blocks.into_sorted();
+        let calls: Vec<AccumCall> = blocks
             .iter()
-            .zip(&self.args)
             .filter(|(b, _)| b["type"] == "tool_use")
             .map(|(b, args)| AccumCall {
                 id: b["id"].as_str().unwrap_or("").to_string(),
@@ -321,7 +351,7 @@ impl AnthropicAcc {
                 extra: None,
             })
             .collect();
-        let parts: Vec<Value> = self.blocks.into_iter().filter(|b| !b.is_null()).collect();
+        let parts: Vec<Value> = blocks.into_iter().map(|(b, _)| b).filter(|b| !b.is_null()).collect();
         let native = (!parts.is_empty()).then(|| native_turn("messages", cfg, parts));
         (self.content, calls, Some(self.usage), native)
     }
@@ -354,55 +384,6 @@ pub(crate) fn anthropic_stream(
 }
 
 // --------------------------------------------------------------- Responses
-
-/// OpenAI models that reason (and so return encrypted reasoning items).
-fn openai_reasoning_model(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
-    let m = m.rsplit('/').next().unwrap_or(&m);
-    ["o1", "o3", "o4", "gpt-5", "codex"].iter().any(|p| m.starts_with(p)) || m.contains("gpt-oss")
-}
-
-/// The Messages `output_config.effort` for a haikucode level. Every current
-/// model takes low…max; `xhigh` arrived with Opus 4.7, so the 4.6 models get
-/// `high` for it, and Opus 4.5 tops out at `high`.
-fn anthropic_effort<'a>(model: &str, level: &'a str) -> &'a str {
-    let m = model.to_ascii_lowercase();
-    match level {
-        "xhigh" if m.contains("4-6") => "high",
-        "xhigh" | "max" if m.contains("opus-4-5") => "high",
-        l => l,
-    }
-}
-
-/// OpenAI models that take `xhigh` effort: GPT-5.2 and later, and the
-/// codex-max models. Older ones top out at `high`.
-pub(crate) fn openai_has_xhigh(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
-    let m = m.rsplit('/').next().unwrap_or(&m);
-    let minor = m.strip_prefix("gpt-5.").and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok());
-    minor.is_some_and(|n| n >= 2) || m.contains("codex-max")
-}
-
-/// `xhigh`/`max` for OpenAI: `xhigh` where the model has it (OpenAI has no
-/// `max`), else `high`.
-pub(crate) fn openai_top_effort(model: &str) -> &'static str {
-    if openai_has_xhigh(model) { "xhigh" } else { "high" }
-}
-
-/// The Responses `reasoning.effort` for a haikucode level. "off" is each
-/// family's floor: `none` on gpt-5.1 and later, `minimal` on the original
-/// gpt-5 models, `low` on the o-series.
-fn responses_effort(model: &str, level: &str) -> &'static str {
-    match level {
-        "low" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        "xhigh" | "max" => openai_top_effort(model),
-        _ if model.starts_with('o') => "low",
-        _ if model.starts_with("gpt-5") && !model.starts_with("gpt-5.") => "minimal",
-        _ => "none",
-    }
-}
 
 /// A stored output item made ready to send back as input: with `store`
 /// false nothing is persisted server-side, so item ids other than a reasoning
@@ -493,12 +474,13 @@ pub(crate) fn responses_body(cfg: &Config, messages: &[Message], tools: Option<&
     } else if let Some(t) = cfg.temperature() {
         body["temperature"] = json!(t);
     }
-    let reasoner = openai_reasoning_model(&cfg.model);
+    let caps = cfg.caps();
+    let reasoner = caps.openai_reasoner;
     let level = cfg.reasoning.as_str();
     if reasoner || level != "auto" {
         let mut r = json!({});
         if level != "auto" {
-            r["effort"] = json!(responses_effort(&cfg.model, level));
+            r["effort"] = json!(caps.effort.openai(level));
         }
         if reasoner {
             r["summary"] = json!("auto");
@@ -515,7 +497,7 @@ pub(crate) fn responses_body(cfg: &Config, messages: &[Message], tools: Option<&
 #[derive(Default)]
 pub(crate) struct ResponsesAcc {
     /// Function calls by output index.
-    calls: Vec<(u64, AccumCall)>,
+    calls: ByIndex<AccumCall>,
     /// Finished output items by output index (from `output_item.done`, the
     /// only place a reasoning item's encrypted content is complete).
     items: Vec<(u64, Value)>,
@@ -525,14 +507,6 @@ pub(crate) struct ResponsesAcc {
 }
 
 impl ResponsesAcc {
-    fn call_at(&mut self, idx: u64) -> &mut AccumCall {
-        if let Some(i) = self.calls.iter().position(|(k, _)| *k == idx) {
-            return &mut self.calls[i].1;
-        }
-        self.calls.push((idx, AccumCall::default()));
-        &mut self.calls.last_mut().unwrap().1
-    }
-
     /// Apply one event. Ok(true) once the response is complete.
     pub(crate) fn on_event(
         &mut self,
@@ -546,7 +520,7 @@ impl ResponsesAcc {
             "response.output_item.added" | "response.output_item.done" => {
                 let item = &ev["item"];
                 if item["type"] == "function_call" {
-                    let c = self.call_at(idx);
+                    let c = self.calls.at(idx);
                     c.id = item["call_id"].as_str().unwrap_or("").to_string();
                     c.name = item["name"].as_str().unwrap_or("").to_string();
                     // The finished item's arguments are authoritative.
@@ -558,7 +532,7 @@ impl ResponsesAcc {
                     self.items.push((idx, item.clone()));
                 }
             }
-            "response.function_call_arguments.delta" => self.call_at(idx).args.push_str(delta),
+            "response.function_call_arguments.delta" => self.calls.at(idx).args.push_str(delta),
             "response.output_text.delta" => {
                 on_content(delta);
                 self.content.push_str(delta);
@@ -596,9 +570,8 @@ impl ResponsesAcc {
     }
 
     pub(crate) fn finish(mut self, cfg: &Config) -> Streamed {
-        self.calls.sort_by_key(|(k, _)| *k);
         self.items.sort_by_key(|(k, _)| *k);
-        let calls: Vec<AccumCall> = self.calls.into_iter().map(|(_, c)| c).filter(|c| !c.name.is_empty()).collect();
+        let calls: Vec<AccumCall> = self.calls.into_sorted().into_iter().filter(|c| !c.name.is_empty()).collect();
         let parts: Vec<Value> = self.items.into_iter().map(|(_, it)| it).collect();
         let native = (!parts.is_empty()).then(|| native_turn("responses", cfg, parts));
         (self.content, calls, self.usage, native)
@@ -704,6 +677,8 @@ mod tests {
         let off = anthropic_body(&cfg("anthropic", "claude-opus-5-5", "off"), &history(), None);
         assert!(off.get("thinking").is_none());
         assert_eq!(off["output_config"]["effort"], "low");
+        let older = anthropic_body(&cfg("anthropic", "claude-sonnet-4-6", "xhigh"), &history(), None);
+        assert_eq!(older["output_config"]["effort"], "high", "4.6 predates xhigh");
     }
 
     fn run_anthropic(events: &[Value], c: &Config) -> (Streamed, String) {
@@ -765,6 +740,39 @@ mod tests {
     }
 
     #[test]
+    fn huge_stream_indexes_are_stored_by_key() {
+        // Vecs resized to these indexes would abort the process.
+        let c = cfg("anthropic", "claude-opus-5-5", "auto");
+        let ((content, calls, _, native), _) = run_anthropic(
+            &[
+                json!({"type": "content_block_start", "index": 4_000_000_000u64, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {}}}),
+                json!({"type": "content_block_delta", "index": 4_000_000_000u64, "delta": {"type": "input_json_delta", "partial_json": "{}"}}),
+                json!({"type": "content_block_stop", "index": 4_000_000_000u64}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi."}}),
+                // A delta for a block that never started is ignored.
+                json!({"type": "content_block_delta", "index": 7, "delta": {"type": "text_delta", "text": "stray"}}),
+                json!({"type": "message_stop"}),
+            ],
+            &c,
+        );
+        assert_eq!(content, "Hi.");
+        assert_eq!((calls.len(), calls[0].args.as_str()), (1, "{}"));
+        let parts = native.unwrap()["parts"].as_array().unwrap().clone();
+        assert_eq!((parts.len(), parts[0]["type"].as_str()), (2, Some("text")), "blocks in index order");
+
+        let mut acc = ResponsesAcc::default();
+        for ev in [
+            json!({"type": "response.output_item.added", "output_index": u64::MAX, "item": {"type": "function_call", "call_id": "call_9", "name": "bash", "arguments": ""}}),
+            json!({"type": "response.function_call_arguments.delta", "output_index": u64::MAX, "delta": "{}"}),
+        ] {
+            acc.on_event(&ev, &mut |_| {}, &mut |_| {}).unwrap();
+        }
+        let (_, calls, _, _) = acc.finish(&cfg("openai", "gpt-5.2", "auto"));
+        assert_eq!((calls[0].id.as_str(), calls[0].args.as_str()), ("call_9", "{}"));
+    }
+
+    #[test]
     fn messages_stream_errors_are_typed_for_retry() {
         let mut acc = AnthropicAcc::default();
         let err = acc
@@ -801,15 +809,11 @@ mod tests {
         // A non-reasoning model is never sent the include (it 400s).
         let plain = responses_body(&cfg("openai", "gpt-4o-mini", "auto"), &history(), None);
         assert!(plain.get("include").is_none() && plain.get("reasoning").is_none());
-        assert_eq!(responses_effort("gpt-5", "off"), "minimal");
-        assert_eq!(responses_effort("o3", "off"), "low");
-        assert_eq!(responses_effort("gpt-5.2", "max"), "xhigh");
-        assert_eq!(responses_effort("gpt-5.1", "xhigh"), "high");
-        assert_eq!(responses_effort("gpt-5.1-codex-max", "max"), "xhigh");
-        assert_eq!(anthropic_effort("claude-opus-5-5", "xhigh"), "xhigh");
-        assert_eq!(anthropic_effort("claude-sonnet-4-6", "xhigh"), "high");
-        assert_eq!(anthropic_effort("claude-sonnet-4-6", "max"), "max");
-        assert_eq!(anthropic_effort("claude-opus-4-5", "max"), "high");
+        // Effort per model family: see config's model_caps tests.
+        let o3 = responses_body(&cfg("openai", "o3", "off"), &history(), None);
+        assert_eq!(o3["reasoning"]["effort"], "low");
+        let max = responses_body(&cfg("openai", "gpt-5.1", "max"), &history(), None);
+        assert_eq!(max["reasoning"]["effort"], "high", "gpt-5.1 has no xhigh");
     }
 
     #[test]

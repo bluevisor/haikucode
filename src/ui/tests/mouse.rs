@@ -2,18 +2,16 @@ use super::*;
 
 #[test]
 fn mouse_capture_defaults_to_on_everywhere_and_honours_the_override() {
-    assert!(want_mouse_capture("iTerm.app", None));
-    assert!(want_mouse_capture("", None));
-    assert!(want_mouse_capture("WarpTerminal", None));
+    // No terminal is special-cased any more (Warp included): on by default.
+    assert!(want_mouse_capture(None));
 
-    assert!(want_mouse_capture("WarpTerminal", Some("1")));
-    assert!(want_mouse_capture("WarpTerminal", Some("true")));
-    assert!(want_mouse_capture("WarpTerminal", Some("ON")));
-    assert!(!want_mouse_capture("iTerm.app", Some("0")));
-    assert!(!want_mouse_capture("iTerm.app", Some("off")));
+    assert!(want_mouse_capture(Some("1")));
+    assert!(want_mouse_capture(Some("true")));
+    assert!(want_mouse_capture(Some("ON")));
+    assert!(!want_mouse_capture(Some("0")));
+    assert!(!want_mouse_capture(Some("off")));
     // Unrecognised value: keep application mouse handling enabled.
-    assert!(want_mouse_capture("WarpTerminal", Some("maybe")));
-    assert!(want_mouse_capture("iTerm.app", Some("maybe")));
+    assert!(want_mouse_capture(Some("maybe")));
 }
 
 /// A drag is a range of screen cells in the output box: it can't start

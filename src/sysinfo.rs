@@ -9,7 +9,7 @@ pub fn network_line(ascii: bool) -> String {
     let sep = if ascii { " - " } else { " · " };
     let mut parts = vec![format!("{dot} ONLINE")];
     // Haiku has no CLI-readable Wi-Fi state (and a VM has no Wi-Fi at all).
-    if !cfg!(target_os = "haiku") {
+    if crate::platform::current().wifi != crate::platform::Wifi::None {
         parts.push(match ssid() {
             Some(s) => format!("WiFi: {s}"),
             None => format!("WiFi: {}", wifi_state()),
@@ -29,13 +29,26 @@ fn local_ip() -> Option<String> {
     Some(sock.local_addr().ok()?.ip().to_string())
 }
 
+/// What a banner probe printed, and whether it exited 0.
+struct Probe {
+    stdout: String,
+    ok: bool,
+}
+
+/// Run a banner probe with a short deadline: these run before the first
+/// frame, and a wedged `nmcli` (NetworkManager restarting) or `wdutil` used
+/// to hold up startup with no limit. None when it can't start or times out.
+fn probe(program: &str, args: &[&str]) -> Option<Probe> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    let out = crate::proc::run(&mut cmd, std::time::Duration::from_secs(2), 256 * 1024, None).ok()?;
+    let crate::proc::End::Exited(status) = out.end else { return None };
+    Some(Probe { stdout: out.stdout.text(), ok: status.success() })
+}
+
 /// macOS: the Wi-Fi service device (usually en0), from networksetup.
 fn macos_wifi_device() -> Option<String> {
-    let out = std::process::Command::new("networksetup")
-        .arg("-listallhardwareports")
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = probe("networksetup", &["-listallhardwareports"])?.stdout;
     let mut in_wifi = false;
     for line in text.lines() {
         if let Some(port) = line.strip_prefix("Hardware Port:") {
@@ -53,11 +66,8 @@ fn macos_wifi_device() -> Option<String> {
 /// (possibly as `<redacted>`) only while associated to a network.
 fn macos_ssid_raw() -> Option<String> {
     let dev = macos_wifi_device().unwrap_or_else(|| "en0".to_string());
-    let out = std::process::Command::new("ipconfig")
-        .args(["getsummary", &dev])
-        .output()
-        .ok()?;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    let out = probe("ipconfig", &["getsummary", &dev])?;
+    for line in out.stdout.lines() {
         if let Some(rest) = line.trim().strip_prefix("SSID : ") {
             let s = rest.trim();
             if !s.is_empty() {
@@ -74,16 +84,14 @@ fn macos_ssid_raw() -> Option<String> {
 /// terminal Location Services makes the real name appear). On Linux tries
 /// NetworkManager (nmcli), then iwgetid, then iw.
 fn ssid() -> Option<String> {
-    if cfg!(target_os = "macos") {
+    if crate::platform::current().wifi == crate::platform::Wifi::Mac {
         return match macos_ssid_raw() {
             Some(s) if s == "<redacted>" => macos_ssid_wdutil(),
             other => other,
         };
     }
-    if let Ok(out) =
-        std::process::Command::new("nmcli").args(["-t", "-f", "active,ssid", "dev", "wifi"]).output()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
+    if let Some(out) = probe("nmcli", &["-t", "-f", "active,ssid", "dev", "wifi"]) {
+        for line in out.stdout.lines() {
             if let Some(rest) = line.strip_prefix("yes:") {
                 let s = rest.trim();
                 if !s.is_empty() {
@@ -92,15 +100,15 @@ fn ssid() -> Option<String> {
             }
         }
     }
-    if let Ok(out) = std::process::Command::new("iwgetid").arg("-r").output() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if let Some(out) = probe("iwgetid", &["-r"]) {
+        let s = out.stdout.trim().to_string();
         if !s.is_empty() {
             return Some(s);
         }
     }
     for iface in wireless_ifaces() {
-        if let Ok(out) = std::process::Command::new("iw").args(["dev", &iface, "link"]).output() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(out) = probe("iw", &["dev", &iface, "link"]) {
+            for line in out.stdout.lines() {
                 if let Some(rest) = line.trim().strip_prefix("SSID:") {
                     let s = rest.trim();
                     if !s.is_empty() {
@@ -120,15 +128,11 @@ fn ssid() -> Option<String> {
 ///   echo "$USER ALL=(root) NOPASSWD: /usr/bin/wdutil info" \
 ///     | sudo tee /etc/sudoers.d/haikucode-wifi && sudo chmod 440 /etc/sudoers.d/haikucode-wifi
 fn macos_ssid_wdutil() -> Option<String> {
-    let out = std::process::Command::new("sudo")
-        .args(["-n", "/usr/bin/wdutil", "info"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let out = probe("sudo", &["-n", "/usr/bin/wdutil", "info"])?;
+    if !out.ok {
         return None;
     }
-    parse_wdutil_ssid(&String::from_utf8_lossy(&out.stdout))
+    parse_wdutil_ssid(&out.stdout)
 }
 
 /// First `SSID : <name>` line of `wdutil info` output (BSSID lines don't match).
@@ -188,7 +192,7 @@ pub fn hardware_line(ascii: bool) -> String {
     let mut parts = Vec::new();
     if let Some(b) = board_model() {
         parts.push(b);
-    } else if cfg!(target_os = "haiku") {
+    } else if crate::platform::current().hardware_names_os {
         // No device tree to name the machine; the OS release says more.
         parts.push(os_name());
     }
@@ -221,11 +225,15 @@ pub fn host_descriptor() -> String {
 /// "macOS 26.7.1" on a Mac (it used to say "Linux" there, and the model then
 /// reached for GNU tools like `timeout` that macOS doesn't have).
 pub fn os_name() -> String {
+    use crate::platform::OsRelease;
+    let source = crate::platform::current().os_release;
     #[cfg(target_os = "haiku")]
-    if let Some(name) = haiku_os_name() {
-        return name;
+    if source == OsRelease::Uname {
+        if let Some(name) = haiku_os_name() {
+            return name;
+        }
     }
-    if cfg!(target_os = "macos") {
+    if source == OsRelease::SystemVersionPlist {
         let plist = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").unwrap_or_default();
         let version = plist
             .split("<key>ProductVersion</key>")
@@ -306,7 +314,7 @@ fn parse_kb(s: &str) -> u64 {
 }
 
 fn wifi_state() -> String {
-    if cfg!(target_os = "macos") {
+    if crate::platform::current().wifi == crate::platform::Wifi::Mac {
         // Associated (name possibly hidden by macOS privacy) vs not.
         return if macos_ssid_raw().is_some() { "Online".into() } else { "Offline".into() };
     }
@@ -333,7 +341,18 @@ fn wifi_state() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_wdutil_ssid;
+    use super::{parse_wdutil_ssid, probe};
+
+    /// A hung probe must not hold up the launch banner.
+    #[test]
+    fn probes_have_a_deadline() {
+        let t = std::time::Instant::now();
+        assert!(probe("sh", &["-c", "sleep 30"]).is_none());
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(probe("haikucode-no-such-tool", &[]).is_none());
+        let p = probe("sh", &["-c", "echo SSID : x; exit 1"]).unwrap();
+        assert!(!p.ok && p.stdout.contains("SSID"));
+    }
 
     #[test]
     fn wdutil_ssid_skips_bssid_and_redacted() {
