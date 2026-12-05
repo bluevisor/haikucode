@@ -320,7 +320,6 @@ impl Config {
         }
         // Resolve the effective key from the per-provider map.
         cfg.resolve_key();
-        cfg.sync_auth_mode();
         cfg
     }
 

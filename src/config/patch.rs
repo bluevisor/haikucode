@@ -43,10 +43,9 @@ impl Config {
                 self.provider = provider.clone();
                 self.base_url = base_url.clone();
                 self.model = model.clone();
-                // Swap to the new provider's saved key (or empty) and its
-                // sign-in method.
+                // Swap to the new provider's saved key (or empty); its
+                // sign-in method follows from `auth()`.
                 self.resolve_key();
-                self.sync_auth_mode();
             }
             ConfigPatch::AddProvider(cp) => {
                 self.custom_providers.retain(|c| c.name != cp.name);
@@ -73,7 +72,6 @@ impl Config {
                 } else if auth_methods(provider).contains(&m) {
                     self.auth_modes.insert(provider.clone(), m.id().to_string());
                 }
-                self.sync_auth_mode();
             }
             ConfigPatch::SignedIn { provider, token } => {
                 self.oauth.insert(provider.clone(), token.clone());
@@ -84,7 +82,6 @@ impl Config {
                 if self.auth_for(provider) == AuthMethod::Sub {
                     self.auth_modes.remove(provider);
                 }
-                self.sync_auth_mode();
             }
             ConfigPatch::BaseUrl(u) => {
                 self.base_url = u.clone();

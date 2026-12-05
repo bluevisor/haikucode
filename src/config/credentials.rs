@@ -76,11 +76,6 @@ impl Config {
         self.auth_for(&self.provider)
     }
 
-    /// Mirror the active provider's sign-in method into `auth_mode`.
-    pub fn sync_auth_mode(&mut self) {
-        self.auth_mode = self.auth().id().to_string();
-    }
-
     /// Is `provider` signed in with a subscription token?
     pub fn signed_in(&self, provider: &str) -> bool {
         self.oauth.get(provider).is_some_and(|t| !t.access_token.is_empty())

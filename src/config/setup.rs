@@ -98,7 +98,6 @@ pub fn run_setup() -> Result<Config> {
     } else {
         cfg.auth_modes.insert(prov.clone(), method.id().to_string());
     }
-    cfg.sync_auth_mode();
     match method {
         AuthMethod::Api | AuthMethod::Plan => {
             if let Some(url) = key_url(&prov, method == AuthMethod::Plan) {

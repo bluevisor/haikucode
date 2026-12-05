@@ -126,10 +126,6 @@ pub struct Config {
     /// Per-provider subscription-login tokens (OAuth). Keyed by provider name.
     #[serde(default)]
     pub oauth: BTreeMap<String, OAuthToken>,
-    /// Credential source for the active provider (mirrors its `auth_modes`
-    /// entry; see `AuthMethod`). Not persisted itself.
-    #[serde(default = "default_auth_mode")]
-    pub auth_mode: String,
     /// How each provider signs in, by name: "api" (API key, the default),
     /// "sub" (subscription login), "plan" (a coding-plan key on the plan's
     /// own endpoint) or "none" (a keyless custom server).
@@ -315,9 +311,6 @@ fn default_true() -> bool {
 fn default_permission() -> String {
     "ask".to_string()
 }
-fn default_auth_mode() -> String {
-    "api".to_string()
-}
 fn default_max_tool_calls() -> u32 {
     0 // "auto" — see AUTO_STEPS in agent.rs
 }
@@ -390,7 +383,6 @@ impl Default for Config {
             api_key: String::new(),
             api_keys: BTreeMap::new(),
             oauth: BTreeMap::new(),
-            auth_mode: default_auth_mode(),
             auth_modes: BTreeMap::new(),
             theme: default_theme(),
             context_window: default_ctx(),

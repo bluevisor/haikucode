@@ -612,7 +612,6 @@ impl App {
         self.settings.model = model.clone();
         self.model_info = model.clone();
         self.settings.resolve_key();
-        self.settings.sync_auth_mode();
         let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::Provider { provider, base_url, model }));
     }
 
