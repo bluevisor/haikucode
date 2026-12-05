@@ -302,9 +302,12 @@ fn sleep_unless_cancelled(d: Duration, cancel: &AtomicBool) -> bool {
 }
 
 pub fn agent_http() -> ureq::Agent {
+    // A write deadline too: a big request body (a long conversation, an
+    // image) to a server that stopped reading would otherwise block forever.
     ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(20))
         .timeout_read(std::time::Duration::from_secs(60))
+        .timeout_write(std::time::Duration::from_secs(60))
         .user_agent("haikucode/0.1")
         .build()
 }

@@ -18,6 +18,7 @@ mod money;
 mod native;
 mod oneshot;
 mod policy;
+mod proc;
 mod sandbox;
 mod sessions;
 mod startup;
