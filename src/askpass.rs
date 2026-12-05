@@ -119,6 +119,10 @@ pub fn setup(ui: Sender<UiEvent>) {
         for conn in listener.incoming() {
             match conn {
                 Ok(stream) => handle_conn(stream, &ui),
+                // A signal or a client that hung up before accept: transient,
+                // and ending this loop would leave every later sudo prompt
+                // with no one listening.
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted) => continue,
                 Err(_) => break,
             }
         }

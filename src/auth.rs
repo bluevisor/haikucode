@@ -349,6 +349,9 @@ fn read_request_head(stream: &mut std::net::TcpStream, timeout: Duration) -> Str
     let mut buf = [0u8; 2048];
     while head.len() < 8192 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
         match stream.read(&mut buf) {
+            // A signal (the terminal's resize, SIGWINCH) interrupts the
+            // read; that isn't the browser hanging up.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Ok(0) | Err(_) => break,
             Ok(n) => head.extend_from_slice(&buf[..n]),
         }
