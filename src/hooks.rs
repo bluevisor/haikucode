@@ -20,9 +20,7 @@
 //! wildcards (`mcp__*`); no matcher means every tool.
 
 use serde_json::Value;
-use std::io::Write;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -209,58 +207,30 @@ enum HookExit {
     Warn(String),
 }
 
+/// Bytes of each hook stream kept while it runs; the results are cut to a few
+/// KB below, so this only bounds memory against a hook that floods.
+const HOOK_OUT_CAP: usize = 64 * 1024;
+
 fn run_hook(h: &Hook, stdin_data: &str) -> HookExit {
     let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(&h.command)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    cmd.arg("-c").arg(&h.command);
+    let deadline = Duration::from_secs(h.timeout.max(1));
+    let out = match crate::proc::run(&mut cmd, deadline, HOOK_OUT_CAP, Some(stdin_data.as_bytes())) {
+        Ok(o) => o,
         Err(e) => return HookExit::Warn(format!("could not start: {e}")),
     };
-    let pid = child.id();
-    if let Some(mut si) = child.stdin.take() {
-        let data = stdin_data.to_string();
-        // Write on a helper thread: a hook that never reads stdin must not
-        // deadlock us on a full pipe.
-        std::thread::spawn(move || {
-            let _ = si.write_all(data.as_bytes());
-        });
+    if out.end == crate::proc::End::TimedOut {
+        return HookExit::Warn(format!("timed out after {}s", h.timeout));
     }
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(Duration::from_secs(h.timeout.max(1))) {
-        Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-            match out.status.code() {
-                Some(0) => HookExit::Ok(crate::api::truncate(&stdout, 8000)),
-                Some(2) => HookExit::Block(crate::api::truncate(&stderr, 4000)),
-                code => HookExit::Warn(format!(
-                    "exit {}: {}",
-                    code.map(|c| c.to_string())
-                        .unwrap_or_else(|| "signal".into()),
-                    crate::api::truncate(stderr.trim(), 1000)
-                )),
-            }
-        }
-        Ok(Err(e)) => HookExit::Warn(e.to_string()),
-        Err(_) => {
-            let _ = Command::new("kill")
-                .arg("-KILL")
-                .arg(format!("-{pid}"))
-                .status();
-            HookExit::Warn(format!("timed out after {}s", h.timeout))
-        }
+    let (stdout, stderr) = (out.stdout.text(), out.stderr.text());
+    match out.code() {
+        Some(0) => HookExit::Ok(crate::api::truncate(&stdout, 8000)),
+        Some(2) => HookExit::Block(crate::api::truncate(&stderr, 4000)),
+        code => HookExit::Warn(format!(
+            "exit {}: {}",
+            code.map(|c| c.to_string()).unwrap_or_else(|| "signal".into()),
+            crate::api::truncate(stderr.trim(), 1000)
+        )),
     }
 }
 
@@ -367,5 +337,17 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_flooding_hook_is_capped_and_still_continues() {
+        let h = hooks(r#"{"hooks":{"Stop":[{"command":"yes flood | head -c 3000000"}]}}"#);
+        match h.run("Stop", "", &serde_json::json!({})) {
+            Outcome::Continue { context } => {
+                assert!(context.starts_with("flood\nflood"), "{}", &context[..20]);
+                assert!(context.chars().count() <= 8000, "cut like before");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

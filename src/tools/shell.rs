@@ -6,8 +6,8 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 // ----------------------------------------------------------------- bash -----
 
@@ -28,81 +28,45 @@ fn shell(command: &str, cwd: &Path) -> (Command, Option<crate::sandbox::Guard>, 
     }
 }
 
+/// Bytes of each of stdout and stderr a one-shot command keeps (head and
+/// tail halves) while it runs; the tool result is cut far shorter anyway.
+const BASH_OUT_CAP: usize = 1_000_000;
+
 pub fn bash(command: &str, timeout: u64, cwd: &Path, cancel: &AtomicBool) -> String {
     // `_guard` keeps the Linux sandbox ruleset open until the child is spawned.
     let (mut cmd, _guard, sandbox, warning) = shell(command, cwd);
-    cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Own process group so we can kill the whole tree on timeout or interrupt.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let child = match cmd.spawn() {
-        Ok(c) => c,
+    cmd.current_dir(cwd);
+    // Own process group (see `proc`), so a timeout or an Esc kills the whole
+    // tree; polled so an Esc interrupts a long-running command at once.
+    let deadline = Duration::from_secs(timeout.max(1));
+    let output = match crate::proc::run_with(&mut cmd, deadline, BASH_OUT_CAP, None, Some(cancel)) {
+        Ok(o) => o,
         Err(e) => return format!("ERROR: failed to spawn shell: {e}"),
     };
-    let pid = child.id();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    // Poll on a short interval so an Esc (cancel) interrupts a long-running
-    // command instead of blocking the worker until the timeout elapses.
-    let deadline = Instant::now() + Duration::from_secs(timeout.max(1));
-    loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(output)) => {
-                let mut out = String::new();
-                out.push_str(&String::from_utf8_lossy(&output.stdout));
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if !stderr.trim().is_empty() {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    out.push_str("[stderr]\n");
-                    out.push_str(&stderr);
-                }
-                let code = output.status.code().unwrap_or(-1);
-                out = out.trim_end().to_string();
-                out.push_str(&format!("\n[exit {code}]"));
-                if let Some(note) = sandbox.as_ref().and_then(|sb| sb.explain(&out, code)) {
-                    out.push('\n');
-                    out.push_str(&note);
-                }
-                if let Some(w) = &warning {
-                    out = format!("{w}\n{out}");
-                }
-                return truncate(out.trim(), MAX_TOOL_OUTPUT);
-            }
-            Ok(Err(e)) => return format!("ERROR: {e}"),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Negative pid = kill whole process group (sh + grandchildren).
-                // Routed through `sh -c` to match bash_kill (a bare
-                // `Command::new("kill")` mis-targets the group in some sandboxes).
-                let kill = |pid: u32| {
-                    let _ = Command::new("sh").arg("-c").arg(format!("kill -KILL -{pid}")).status();
-                };
-                if cancel.load(Ordering::Relaxed) {
-                    kill(pid);
-                    let _ = rx.recv_timeout(Duration::from_millis(500));
-                    return "ERROR: interrupted by user".to_string();
-                }
-                if Instant::now() >= deadline {
-                    kill(pid);
-                    // Give the waiter thread a moment to reap the killed child.
-                    let _ = rx.recv_timeout(Duration::from_millis(500));
-                    return format!("ERROR: command timed out after {timeout}s");
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return "ERROR: shell waiter disconnected".to_string();
-            }
+    let code = match output.end {
+        crate::proc::End::Cancelled => return "ERROR: interrupted by user".to_string(),
+        crate::proc::End::TimedOut => return format!("ERROR: command timed out after {timeout}s"),
+        crate::proc::End::Exited(s) => s.code().unwrap_or(-1),
+    };
+    let mut out = output.stdout.text();
+    let stderr = output.stderr.text();
+    if !stderr.trim().is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
         }
+        out.push_str("[stderr]\n");
+        out.push_str(&stderr);
     }
+    out = out.trim_end().to_string();
+    out.push_str(&format!("\n[exit {code}]"));
+    if let Some(note) = sandbox.as_ref().and_then(|sb| sb.explain(&out, code)) {
+        out.push('\n');
+        out.push_str(&note);
+    }
+    if let Some(w) = &warning {
+        out = format!("{w}\n{out}");
+    }
+    truncate(out.trim(), MAX_TOOL_OUTPUT)
 }
 
 // -------------------------------------------------------- background jobs ---
@@ -118,6 +82,29 @@ struct Job {
 }
 
 const JOB_BUF_MAX: usize = 1_000_000;
+/// Longest single line a job's output keeps; the rest of the line is dropped.
+const JOB_LINE_MAX: usize = 64 * 1024;
+
+/// Copy a job's output into `buf` until the pipe closes. Reads raw bytes:
+/// `read_line` errors on output that isn't UTF-8, which stopped the reader,
+/// let the pipe fill and blocked the job forever. Past `JOB_BUF_MAX` it keeps
+/// reading (and discarding) for the same reason.
+fn drain_job_output(pipe: impl Read, buf: &Mutex<String>) {
+    let mut reader = std::io::BufReader::new(pipe);
+    let mut line = Vec::new();
+    while let Ok((n, cut)) = crate::proc::read_line_capped(&mut reader, &mut line, JOB_LINE_MAX) {
+        if n == 0 {
+            break;
+        }
+        let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+        if b.len() < JOB_BUF_MAX {
+            b.push_str(&String::from_utf8_lossy(&line));
+            if cut {
+                b.push_str(&format!(" ... [line cut at {JOB_LINE_MAX} bytes]\n"));
+            }
+        }
+    }
+}
 
 fn jobs() -> &'static Mutex<HashMap<u32, Job>> {
     static JOBS: OnceLock<Mutex<HashMap<u32, Job>>> = OnceLock::new();
@@ -135,11 +122,7 @@ pub fn bash_background(command: &str, cwd: &Path) -> String {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Own process group, so bash_kill can take out the whole pipeline.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    crate::proc::own_group(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return format!("ERROR: failed to spawn shell: {e}"),
@@ -153,18 +136,7 @@ pub fn bash_background(command: &str, cwd: &Path) -> String {
     ];
     for pipe in pipes.into_iter().flatten() {
         let buf = buf.clone();
-        std::thread::spawn(move || {
-            use std::io::BufRead;
-            let mut reader = std::io::BufReader::new(pipe);
-            let mut line = String::new();
-            while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
-                let mut b = buf.lock().unwrap();
-                if b.len() < JOB_BUF_MAX {
-                    b.push_str(&line);
-                }
-                line.clear();
-            }
-        });
+        std::thread::spawn(move || drain_job_output(pipe, &buf));
     }
     {
         let exit = exit.clone();
@@ -229,14 +201,14 @@ pub fn bash_kill(id: u64) -> String {
     }
     let pid = job.pid;
     drop(map);
-    // Negative pid = the whole process group (sh + its children).
-    let _ = Command::new("sh").arg("-c").arg(format!("kill -KILL -{pid}")).status();
+    crate::proc::kill_group(pid);
     format!("killed job {id} (process group {pid})")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn background_job_lifecycle() {
@@ -287,5 +259,41 @@ mod tests {
         let out = bash("echo hi", 10, &cwd, &cancel);
         assert!(out.contains("hi"), "got: {out}");
         assert!(out.contains("[exit 0]"), "got: {out}");
+    }
+
+    /// Output that isn't UTF-8 used to stop the job's reader; the pipe then
+    /// filled and the job blocked forever. It must keep flowing and finish.
+    #[test]
+    fn background_job_survives_binary_output_and_huge_lines() {
+        let cwd = std::env::temp_dir();
+        let start = bash_background("printf '\\377\\376 bin\\n'; head -c 300000 /dev/zero | tr '\\0' x; echo; seq 1 20000; echo done", &cwd);
+        let id: u64 = start.split_whitespace().nth(3).and_then(|s| s.parse().ok()).expect("job id");
+        let t = Instant::now();
+        let mut all = String::new();
+        loop {
+            let out = bash_output(id);
+            all.push_str(&out);
+            if out.contains("[exited") || t.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(all.contains("[exited 0]"), "job should finish: {}", truncate(&all, 500));
+        assert!(all.contains("bin"), "the bytes that aren't UTF-8 decode lossily");
+        let buf = jobs().lock().unwrap().get(&(id as u32)).map(|j| j.buf.lock().unwrap().clone()).unwrap();
+        assert!(buf.contains("[line cut at"), "the 300 KB line is capped");
+        assert!(buf.contains("\ndone\n"), "output after the long line still arrives");
+    }
+
+    #[test]
+    fn bash_keeps_the_head_of_a_flood_and_times_out() {
+        let cwd = std::env::temp_dir();
+        let cancel = AtomicBool::new(false);
+        let out = bash("yes abc | head -c 5000000; echo; echo tail-marker; exit 4", 30, &cwd, &cancel);
+        assert!(out.starts_with("abc\nabc\n"), "{}", &out[..40]);
+        assert!(out.contains("[truncated"), "still cut to the tool-output limit");
+        assert!(out.chars().count() <= MAX_TOOL_OUTPUT + 10);
+        let timed = bash("sleep 5", 1, &cwd, &cancel);
+        assert_eq!(timed, "ERROR: command timed out after 1s");
     }
 }

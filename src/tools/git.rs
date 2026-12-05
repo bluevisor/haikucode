@@ -3,8 +3,7 @@
 use super::expand;
 use crate::api::truncate;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 use std::time::Duration;
 
 // --------------------------------------------------------------- git --------
@@ -18,49 +17,34 @@ pub fn in_git_repo(dir: &Path) -> bool {
 
 fn git_cmd(dir: &Path, args: &[&str], timeout_secs: u64) -> std::io::Result<std::process::ExitStatus> {
     let mut c = Command::new("git");
-    c.arg("-C").arg(dir).args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    c.arg("-C").arg(dir).args(args);
     run_proc(&mut c, timeout_secs).map(|o| o.status)
 }
 
 /// Like git_status but captures stdout (used for `rev-parse`, `status`, etc.).
 pub(super) fn git_output(dir: &Path, args: &[&str], timeout_secs: u64) -> std::io::Result<std::process::Output> {
     let mut c = Command::new("git");
-    c.arg("-C").arg(dir).args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    c.arg("-C").arg(dir).args(args);
     run_proc(&mut c, timeout_secs)
 }
 
-/// Spawn a command, wait with timeout, kill the process group on timeout.
-/// Returns the captured Output (stdout + stderr) and the exit status.
+/// Bytes of each git stream kept. Generous — `ls-files` of a huge tree runs
+/// to tens of MB and callers parse all of it — but bounded.
+const GIT_OUT_CAP: usize = 64 * 1024 * 1024;
+
+/// `cmd` through the shared process boundary (`proc::run`: deadline, process
+/// group, capped output), as a `std::process::Output`. A timeout is an Err,
+/// and so is stdout past the cap: callers parse it (file lists), and a list
+/// with its middle cut out would be wrong rather than short.
 fn run_proc(cmd: &mut Command, timeout_secs: u64) -> std::io::Result<std::process::Output> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+    let out = crate::proc::run(cmd, Duration::from_secs(timeout_secs), GIT_OUT_CAP, None)?;
+    let crate::proc::End::Exited(status) = out.end else {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("timed out after {timeout_secs}s")));
+    };
+    if out.stdout.dropped > 0 {
+        return Err(std::io::Error::other(format!("git printed over {} MB", GIT_OUT_CAP >> 20)));
     }
-    let child = cmd.spawn()?;
-    let pid = child.id();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let r = child.wait_with_output();
-        let _ = tx.send(r);
-    });
-    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(e)) => Err(e),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            let _ = Command::new("kill").arg("-KILL").arg(format!("-{pid}")).status();
-            let _ = rx.recv_timeout(Duration::from_millis(500));
-            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("timed out after {timeout_secs}s")))
-        }
-        Err(e) => Err(std::io::Error::other(e.to_string())),
-    }
+    Ok(std::process::Output { status, stdout: out.stdout.bytes, stderr: out.stderr.bytes })
 }
 
 /// Whether edit checkpoints also bump Cargo.toml's patch version. Opt-in with
@@ -157,7 +141,6 @@ fn git_autocommit_with(dir: &Path, paths: &[String], message: &str, bump: bool) 
         for p in &paths {
             c.arg(p);
         }
-        c.stdout(Stdio::null()).stderr(Stdio::null());
         run_proc(&mut c, 10)
             .map(|o| !o.status.success()) // --quiet exits 1 when there ARE differences
             .unwrap_or(false)
@@ -262,28 +245,35 @@ pub fn git_context(dir: &Path) -> Option<String> {
     (!out.trim().is_empty()).then(|| out.trim().to_string())
 }
 
+/// Deadline for the git calls behind the banner and the UI's branch segment:
+/// they run on the UI thread (and at startup), so a wedged git — a network
+/// filesystem, a lock held elsewhere — must not freeze the screen.
+const HEAD_TIMEOUT: u64 = 5;
+
+/// The current branch (`HEAD` when detached or before the first commit).
+/// None outside a repo: git prints nothing on stdout there, so no separate
+/// `in_git_repo` spawn is needed.
+fn head_branch(dir: &Path) -> Option<String> {
+    let out = git_output(dir, &["rev-parse", "--abbrev-ref", "HEAD"], HEAD_TIMEOUT).ok()?;
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!branch.is_empty()).then_some(branch)
+}
+
+/// `git status --porcelain` for its size only: the drain counts its lines
+/// but keeps a few bytes, so a tree with a million untracked files costs no
+/// memory. (lines, any output at all); None when git failed or timed out.
+fn porcelain_size(dir: &Path) -> Option<(u64, bool)> {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir).args(["status", "--porcelain"]);
+    let out = crate::proc::run(&mut c, Duration::from_secs(HEAD_TIMEOUT), 16, None).ok()?;
+    matches!(out.end, crate::proc::End::Exited(_)).then(|| (out.stdout.lines, !out.stdout.bytes.is_empty()))
+}
+
 /// Branch + clean/dirty state for the banner, e.g. `main · 3 changed` or
 /// `main · clean`. `sep` joins them (mode-aware). None outside a repo.
 pub fn git_status_line(dir: &Path, sep: &str) -> Option<String> {
-    if !in_git_repo(dir) {
-        return None;
-    }
-    let branch = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())?;
-    let changed = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
-        .unwrap_or(0);
+    let branch = head_branch(dir)?;
+    let changed = porcelain_size(dir).map(|(lines, _)| lines).unwrap_or(0);
     let state = if changed == 0 {
         "clean".to_string()
     } else {
@@ -292,8 +282,6 @@ pub fn git_status_line(dir: &Path, sep: &str) -> Option<String> {
     Some(format!("{branch}{sep}{state}"))
 }
 
-/// Current branch name and whether the working tree is dirty, for the UI title.
-/// `None` when `dir` is not inside a git repo.
 /// Full SHA of HEAD, or None outside a repo / before the first commit.
 pub fn git_rev(dir: &Path) -> Option<String> {
     let out = git_output(dir, &["rev-parse", "--verify", "HEAD"], 10).ok()?;
@@ -365,26 +353,11 @@ pub fn revert_checkpoints_since(dir: &Path, base: &str) -> std::result::Result<u
     }
 }
 
+/// Current branch name and whether the working tree is dirty, for the UI title.
+/// `None` when `dir` is not inside a git repo.
 pub fn git_head(dir: &Path) -> Option<(String, bool)> {
-    if !in_git_repo(dir) {
-        return None;
-    }
-    let branch = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())?;
-    let dirty = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .map(|o| !o.stdout.is_empty())
-        .unwrap_or(false);
+    let branch = head_branch(dir)?;
+    let dirty = porcelain_size(dir).is_some_and(|(_, any)| any);
     Some((branch, dirty))
 }
 
@@ -561,5 +534,29 @@ mod tests {
         let content = std::fs::read_to_string(&toml).unwrap();
         assert!(content.contains("version = \"0.1.1\""));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn status_line_and_head_count_changes_without_keeping_them() {
+        let dir = std::env::temp_dir().join(format!("haikucode-git-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(git_head(&dir), None, "not a repo yet");
+        let git = |args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q", "-b", "trunk"]);
+        // Before the first commit git still names the branch as HEAD.
+        assert_eq!(git_head(&dir).map(|(b, _)| b).as_deref(), Some("HEAD"));
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "init"]);
+        assert_eq!(git_head(&dir), Some(("trunk".to_string(), false)));
+        assert_eq!(git_status_line(&dir, " · ").as_deref(), Some("trunk · clean"));
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("f{i}.txt")), "x").unwrap();
+        }
+        assert_eq!(git_head(&dir), Some(("trunk".to_string(), true)));
+        assert_eq!(git_status_line(&dir, " · ").as_deref(), Some("trunk · 40 changed"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
