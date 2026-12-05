@@ -107,6 +107,74 @@ sends user input / approvals over mpsc channels; the worker streams back tokens,
 tool events, diffs, and approval requests. This keeps the UI responsive and lets
 `Esc` interrupt a turn.
 
+## Design patterns
+
+Five patterns the bug history converged on — each one paid for in commits, and
+each would have prevented its category's fixes at the root. Start new work here.
+
+**A. Derive, don't sync (single source of truth).** Mirrored state drifts.
+Pricing was a top-level `price_in/out` field every path had to re-sync
+(provider switch, currency cycle, load, save) and each forgot once; ~34 commits
+moved the source of truth into one place — `Config::price_list()` over
+`prices[active]` + the built-in `PRICES` table (`e30fcf0`, `4adb358`, `3044a5f`,
+with the legacy fold-in migration `f5bfe6d`). That job was only half done: the
+old top-level `price_*` fields survived as mirrors on `Config` and on the UI,
+re-copied by two `sync_prices()` functions on load, provider switch and model
+switch, so the next drift waited in whichever path forgot the call. Same root
+for selection: `current_buffer_mut()` read the frame ratatui was about to swap,
+so the copy sometimes read stale cells; `capture_frame()` (`a2e627e`) made the
+copy derive from the frame actually drawn, and the composer shares the
+renderer's wrap/scroll layout model instead of keeping a second one
+(`a767caf`). Rule: if two places hold the same fact, one derives from the
+other — a `sync_*()` call is the smell.
+
+**B. Pure mappers: policy separate from effect.** The mouse work repeatedly
+extracted testable pure functions before fixing anything: `on_mouse()` mapping
+events to a `MouseAction` enum (`7e226a8`, with the loop delegating to it in
+`176f0be`, arms tested in `26d8651`), `want_mouse_capture()` as one policy
+function, `selected_text(buf, area, a, b)` as a pure cell→text mapping. Every
+fix in the selection category (CJK doubling, border leak, stale buffer) landed
+in a *mapping*, never in I/O — because mappings are pure and tested; the
+end-to-end TestBackend test `710b1c7` then proves highlight and clipboard agree.
+Rule: the event loop stays thin; every decision is a pure function with tests.
+
+**C. Make the unknown explicit.** Implicit "blank/guess" states became typed
+ones: `session_cost() -> Option<f64>` (`f3fbb7b`), `/cost` and the status
+segment omit the cost when unknown (`ae5dbdf`, `e671c1b`), one-shot JSON says
+`cost: null` (`2622f29`) instead of guessing a price for a custom server.
+Transient UI state got explicit objects too — `current_activity` +
+`awaiting_response` (`9c537c4`), `GenerationStats` (`9e3066d`). AUDIT.md's
+critical tier is the same pattern: a discarded event, a poisoned worker state,
+a per-process-randomized hash — all implicit, all bugs once made explicit.
+Rule: `Option`/an enum member, never a magic empty value.
+
+**D. Capabilities as one policy table, not if-scatter.** The clipboard copy
+backend (pbcopy / Haiku `clipboard` / wl-copy / xclip / xsel, OSC 52 fallback)
+is negotiated in one place (`43694dd`); mouse capture is one
+`want_mouse_capture()` call. A table also makes a stale row visible: the Warp
+bug was an exception *inside* that one function — skip capture on Warp, so
+Warp's own click-drag selection kept working. Once the app managed its own
+selection, the row had no reason left, and keeping it let Warp turn wheel
+events into Up/Down keys that paged through input history (`9c537c4`). Rule:
+per-platform behavior is a table consulted once, not branches sprinkled at
+call sites — and each row says why it exists, so it can be dropped when the
+reason goes.
+
+**E. Validate and lock at the boundary.** Trust nothing crossing a boundary:
+every subprocess and stream gets a deadline (AUDIT #5–#10: process-group kill,
+`BufReader::take(1MB)`, SSE read timeout), writes check `symlink_metadata`
+first (#23), text is NFC-normalized before matching (#21), concurrent instances
+take a lockfile on `memory.md` (#20), and state files are written atomically
+(`config::atomic_write`). Rule: the boundary is where deadlines, caps,
+normalization and locks live — never inside.
+
+One more category in the history — clippy-style idiom cleanups (`3113583`,
+`2fdb025`, `1b3da45`) — is the one a *tool* solves: `cargo clippy -D warnings`
+is a hard CI gate on a pinned Rust (see CI below).
+
+The commit ids above are Haiku Code's own per-edit checkpoints, kept on the
+`ui-fixes-right-key` branch; `main` carries their squashed PRs.
+
 ## Features
 
 - Tools: bash (timeout, or `background` jobs + bash_output/bash_kill),
