@@ -429,6 +429,52 @@ fn env_keys_are_provider_scoped() {
     assert_eq!(key_env_vars("my-llm-box"), &["HAIKUCODE_API_KEY"]);
 }
 
+/// The spec table is the one place a preset is declared, so every row must be
+/// complete: a key prompt, a price list, a sign-in it can actually run.
+#[test]
+fn every_preset_row_is_complete() {
+    let mut names = std::collections::HashSet::new();
+    for s in SPECS {
+        assert!(names.insert(s.name), "{} is declared twice", s.name);
+        assert!(s.base_url.starts_with("https://") && !s.default_model.is_empty(), "{}", s.name);
+        assert!(s.key_env.len() >= 2 && s.key_env[0] == "HAIKUCODE_API_KEY", "{}: its own key var after the override", s.name);
+        assert!(s.key_url.is_some(), "{}: the key prompt says where to get one", s.name);
+        let p = s.prices.unwrap_or_else(|| panic!("{} has no built-in prices", s.name));
+        assert!(p.input > 0.0 && p.output > 0.0 && p.cached >= 0.0, "{}", s.name);
+        assert!(s.sub.is_none() || s.no_sub_reason.is_none(), "{}: a sign-in and a reason it has none", s.name);
+        if let Some(plan) = s.plan {
+            assert!(plan.url.starts_with("https://"), "{}", s.name);
+            assert_ne!(key_url(s.name, true), key_url(s.name, false), "{}: the plan's key comes from its own page", s.name);
+        }
+    }
+    // Config::default and the picker view both come from the table.
+    let d = Config::default();
+    assert_eq!((d.provider.as_str(), d.base_url.as_str(), d.model.as_str()), PROVIDERS[0]);
+    assert_eq!(PROVIDERS.len(), SPECS.len());
+    // A custom server: nothing known about it but the universal override.
+    let c = spec("my-llm-box");
+    assert!(c.prices.is_none() && c.sub.is_none() && c.plan.is_none() && !c.legacy_thinking);
+    assert_eq!(c.api, ApiKind::Chat);
+}
+
+/// Every subscription row can run a sign-in: its OAuth registration builds,
+/// and the label the UI shows is the row's own.
+#[test]
+fn every_subscription_provider_has_oauth_config() {
+    let subs: Vec<&str> = SPECS.iter().filter(|s| s.sub.is_some()).map(|s| s.name).collect();
+    assert_eq!(subs, ["openai"]);
+    for s in SPECS {
+        let oauth = crate::auth::provider(s.name);
+        assert_eq!(oauth.is_some(), s.sub.is_some(), "{}", s.name);
+        assert_eq!(auth_methods(s.name).contains(&AuthMethod::Sub), s.sub.is_some(), "{}", s.name);
+        let (Some(o), Some(sub)) = (oauth, s.sub) else { continue };
+        assert!(!o.client_id.is_empty() && o.auth_url.starts_with("https://") && o.token_url.starts_with("https://"));
+        assert_eq!(o.label, sub.label);
+        assert_eq!(crate::auth::sub_label(s.name), sub.label);
+    }
+    assert!(crate::auth::provider("my-llm-box").is_none());
+}
+
 /// `"context_window": 0` used to pin 0, read as 1 token, so every turn
 /// compacted. 0 or absent is auto now: the pin, else what the provider
 /// advertised, else the table, and a detection never lands in the config.

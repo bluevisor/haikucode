@@ -1,4 +1,4 @@
-//! Provider presets: sign-in methods, preset/price tables, key env vars,
+//! Provider presets — one `ProviderSpec` row each — plus sign-in methods,
 //! address checks and the context-window table.
 
 use super::*;
@@ -45,11 +45,12 @@ pub fn auth_methods(provider: &str) -> Vec<AuthMethod> {
     if !is_builtin_provider(provider) {
         return vec![AuthMethod::Api, AuthMethod::None];
     }
+    let s = spec(provider);
     let mut v = vec![AuthMethod::Api];
-    if crate::auth::sub_supported(provider) {
+    if s.sub.is_some() {
         v.push(AuthMethod::Sub);
     }
-    if coding_plan_url(provider).is_some() {
+    if s.plan.is_some() {
         v.push(AuthMethod::Plan);
     }
     v
@@ -58,48 +59,30 @@ pub fn auth_methods(provider: &str) -> Vec<AuthMethod> {
 /// A provider's subscription coding plan that is used with a key of its own
 /// on a separate endpoint (Z.ai's GLM Coding Plan).
 pub fn coding_plan_url(provider: &str) -> Option<&'static str> {
-    match provider {
-        "zai" => Some("https://api.z.ai/api/coding/paas/v4"),
-        _ => None,
-    }
+    spec(provider).plan.map(|p| p.url)
 }
 
 /// What the coding plan is called, for the UI.
 pub fn coding_plan_label(provider: &str) -> &'static str {
-    match provider {
-        "zai" => "GLM Coding Plan",
-        _ => "coding plan",
-    }
+    spec(provider).plan.map_or("coding plan", |p| p.label)
 }
 
-/// Where to get an API key for a preset, for the key prompt.
+/// Where to get an API key for a preset, for the key prompt: the plan's own
+/// page for a coding-plan key, else the provider's.
 pub fn key_url(provider: &str, plan: bool) -> Option<&'static str> {
-    Some(match (provider, plan) {
-        ("zai", true) => "z.ai/subscribe (then z.ai/manage-apikey/apikey-list)",
-        ("deepseek", _) => "platform.deepseek.com/api_keys",
-        ("openai", _) => "platform.openai.com/api-keys",
-        ("anthropic", _) => "console.anthropic.com/settings/keys",
-        ("groq", _) => "console.groq.com/keys",
-        ("openrouter", _) => "openrouter.ai/settings/keys",
-        ("google", _) => "aistudio.google.com/apikey",
-        ("zai", _) => "z.ai/manage-apikey/apikey-list",
-        ("vercel", _) => "vercel.com → AI Gateway → API Keys",
-        _ => return None,
-    })
+    let s = spec(provider);
+    let plan_url = if plan { s.plan.and_then(|p| p.key_url) } else { None };
+    plan_url.or(s.key_url)
 }
 
 /// Why a preset has no subscription sign-in, when people often look for one.
 pub fn no_sub_reason(provider: &str) -> Option<&'static str> {
-    match provider {
-        "anthropic" => Some("Claude Pro/Max sign-in isn't available: Anthropic only allows it in its own apps"),
-        "google" => Some("Gemini sign-in isn't available yet: it needs Google's Code Assist API"),
-        _ => None,
-    }
+    spec(provider).no_sub_reason
 }
 
 /// Is `name` one of the built-in presets in `PROVIDERS`?
 pub fn is_builtin_provider(name: &str) -> bool {
-    PROVIDERS.iter().any(|(n, _, _)| *n == name)
+    SPECS.iter().any(|s| s.name == name)
 }
 
 /// Can `name` name a custom provider? Short, lowercase-ish, no spaces, not a
@@ -139,64 +122,244 @@ pub fn normalize_provider_url(value: &str) -> Result<String, String> {
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
-/// Provider presets: (name, base_url, default model) — the single source for
-/// the first-run wizard and the `/config` panel's provider row.
-pub const PROVIDERS: &[(&str, &str, &str)] = &[
-    ("deepseek", "https://api.deepseek.com", "deepseek-flash"),
-    ("openai", "https://api.openai.com/v1", "gpt-4o-mini"),
-    ("anthropic", "https://api.anthropic.com/v1", "claude-opus-5-5"),
-    ("groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
-    ("openrouter", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"),
-    ("google", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
-    ("zai", "https://api.z.ai/api/paas/v4", "glm-5.2"),
-    ("vercel", "https://ai-gateway.vercel.sh/v1", "anthropic/claude-sonnet-5.5"),
+/// A provider's coding plan: a subscription key sent to the plan's own
+/// endpoint instead of the pay-as-you-go one.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanSpec {
+    /// What the plan is called, for the UI.
+    pub label: &'static str,
+    /// The endpoint plan keys go to.
+    pub url: &'static str,
+    /// Where to get a plan key, when it isn't the provider's usual key page.
+    pub key_url: Option<&'static str>,
+}
+
+/// A provider's subscription sign-in (OAuth in the browser).
+#[derive(Clone, Copy, Debug)]
+pub struct SubSpec {
+    /// What the sign-in is called ("ChatGPT").
+    pub label: &'static str,
+    /// The subscription plans that include it, for the sign-in row.
+    pub plans: Option<&'static str>,
+    /// The vendor's OAuth registration (see `crate::auth::provider`).
+    pub oauth: OAuthSpec,
+    /// Signed-in requests go to ChatGPT's Codex backend instead of the
+    /// preset's API: its own URL, the Responses protocol only, the system
+    /// prompt as `instructions`, and no model list.
+    pub codex_backend: bool,
+}
+
+/// The public client registration a vendor's own first-party CLI ships. They
+/// are reverse-engineered and may change, so `crate::auth::provider` lets env
+/// vars override every field without a rebuild.
+#[derive(Clone, Copy, Debug)]
+pub struct OAuthSpec {
+    pub auth_url: &'static str,
+    pub token_url: &'static str,
+    pub client_id: &'static str,
+    pub scope: &'static str,
+    pub redirect_port: u16,
+    pub redirect_path: &'static str,
+    /// Extra query params for the authorize URL.
+    pub extra: &'static [(&'static str, &'static str)],
+}
+
+/// A preset's built-in price list, per 1M tokens, for its default model.
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltinPrices {
+    pub input: f64,
+    pub output: f64,
+    pub cached: f64,
+    pub currency: &'static str,
+}
+
+/// Everything haikucode knows about one provider, in one row: where it lives,
+/// how it signs in, what it costs and which protocol it speaks. Call sites ask
+/// `spec(name)` instead of matching on provider names, so adding a preset is
+/// one row and a stale quirk is visible where it's declared.
+#[derive(Clone, Copy, Debug)]
+pub struct ProviderSpec {
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub default_model: &'static str,
+    /// Env vars that may supply the API key, highest priority first. Only
+    /// the configured provider's are ever read, so a machine with several
+    /// providers' keys exported can't hand the wrong one to this one;
+    /// HAIKUCODE_API_KEY, the explicit universal override, always leads.
+    pub key_env: &'static [&'static str],
+    /// Where to get an API key, for the key prompt.
+    pub key_url: Option<&'static str>,
+    pub plan: Option<PlanSpec>,
+    pub sub: Option<SubSpec>,
+    /// Why there's no subscription sign-in, where people often look for one.
+    pub no_sub_reason: Option<&'static str>,
+    /// `None` for a custom server: no known price, so its cost readout is
+    /// hidden unless the user sets one.
+    pub prices: Option<BuiltinPrices>,
+    /// The protocol spoken when the `apis` setting doesn't pick one: the
+    /// vendor's own where haikucode has an adapter for it.
+    pub api: ApiKind,
+    /// The old `thinking: true` switch reached this provider (as its
+    /// `thinking` field), so loading it means reasoning "medium" here and
+    /// nothing anywhere else.
+    pub legacy_thinking: bool,
+}
+
+const fn prices(input: f64, output: f64, cached: f64) -> Option<BuiltinPrices> {
+    Some(BuiltinPrices { input, output, cached, currency: "USD" })
+}
+
+/// What a custom (OpenAI-compatible) server gets: no price, no sign-in but a
+/// key or none, only the universal key override, chat/completions.
+static CUSTOM: ProviderSpec = ProviderSpec {
+    name: "",
+    base_url: "",
+    default_model: "",
+    key_env: &["HAIKUCODE_API_KEY"],
+    key_url: None,
+    plan: None,
+    sub: None,
+    no_sub_reason: None,
+    prices: None,
+    api: ApiKind::Chat,
+    legacy_thinking: false,
+};
+
+/// The presets, in picker order; the first is the default provider.
+pub const SPECS: &[ProviderSpec] = &[
+    ProviderSpec {
+        name: "deepseek",
+        base_url: "https://api.deepseek.com",
+        default_model: "deepseek-flash",
+        key_env: &["HAIKUCODE_API_KEY", "DEEPSEEK_API_KEY"],
+        key_url: Some("platform.deepseek.com/api_keys"),
+        prices: Some(BuiltinPrices { input: 0.15, output: 0.60, cached: DEEPSEEK_CACHE_HIT_PRICE, currency: "USD" }),
+        legacy_thinking: true,
+        ..CUSTOM
+    },
+    ProviderSpec {
+        name: "openai",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        key_env: &["HAIKUCODE_API_KEY", "OPENAI_API_KEY"],
+        key_url: Some("platform.openai.com/api-keys"),
+        sub: Some(SubSpec {
+            label: "ChatGPT",
+            plans: Some("Plus / Pro / Business"),
+            oauth: OAuthSpec {
+                auth_url: "https://auth.openai.com/oauth/authorize",
+                token_url: "https://auth.openai.com/oauth/token",
+                // Codex CLI's public client id.
+                client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+                scope: "openid profile email offline_access",
+                redirect_port: 1455,
+                redirect_path: "/auth/callback",
+                extra: &[("prompt", "login"), ("id_token_add_organizations", "true")],
+            },
+            codex_backend: true,
+        }),
+        prices: prices(0.15, 0.60, 0.075),
+        api: ApiKind::Responses,
+        ..CUSTOM
+    },
+    ProviderSpec {
+        name: "anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        default_model: "claude-opus-5-5",
+        key_env: &["HAIKUCODE_API_KEY", "ANTHROPIC_API_KEY"],
+        key_url: Some("console.anthropic.com/settings/keys"),
+        no_sub_reason: Some("Claude Pro/Max sign-in isn't available: Anthropic only allows it in its own apps"),
+        prices: prices(15.0, 75.0, 1.50),
+        api: ApiKind::Messages,
+        ..CUSTOM
+    },
+    ProviderSpec {
+        name: "groq",
+        base_url: "https://api.groq.com/openai/v1",
+        default_model: "llama-3.3-70b-versatile",
+        key_env: &["HAIKUCODE_API_KEY", "GROQ_API_KEY"],
+        key_url: Some("console.groq.com/keys"),
+        prices: prices(0.59, 0.79, 0.059),
+        ..CUSTOM
+    },
+    ProviderSpec {
+        name: "openrouter",
+        base_url: "https://openrouter.ai/api/v1",
+        default_model: "openai/gpt-4o-mini",
+        key_env: &["HAIKUCODE_API_KEY", "OPENROUTER_API_KEY"],
+        key_url: Some("openrouter.ai/settings/keys"),
+        prices: prices(0.15, 0.60, 0.075),
+        ..CUSTOM
+    },
+    ProviderSpec {
+        name: "google",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model: "gemini-2.5-flash",
+        key_env: &["HAIKUCODE_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY"],
+        key_url: Some("aistudio.google.com/apikey"),
+        no_sub_reason: Some("Gemini sign-in isn't available yet: it needs Google's Code Assist API"),
+        prices: prices(0.30, 2.50, 0.03),
+        ..CUSTOM
+    },
+    ProviderSpec {
+        name: "zai",
+        base_url: "https://api.z.ai/api/paas/v4",
+        default_model: "glm-5.2",
+        key_env: &["HAIKUCODE_API_KEY", "ZAI_API_KEY", "ZHIPUAI_API_KEY"],
+        key_url: Some("z.ai/manage-apikey/apikey-list"),
+        plan: Some(PlanSpec {
+            label: "GLM Coding Plan",
+            url: "https://api.z.ai/api/coding/paas/v4",
+            key_url: Some("z.ai/subscribe (then z.ai/manage-apikey/apikey-list)"),
+        }),
+        prices: prices(0.60, 2.20, 0.06),
+        legacy_thinking: true,
+        ..CUSTOM
+    },
+    ProviderSpec {
+        name: "vercel",
+        base_url: "https://ai-gateway.vercel.sh/v1",
+        default_model: "anthropic/claude-sonnet-5.5",
+        key_env: &["HAIKUCODE_API_KEY", "AI_GATEWAY_API_KEY"],
+        key_url: Some("vercel.com → AI Gateway → API Keys"),
+        prices: prices(3.00, 15.0, 0.30),
+        ..CUSTOM
+    },
 ];
 
-/// Built-in price lists for the presets: (name, in, out, cached, currency),
-/// per 1M tokens, for each preset's default model. The cost counter follows
-/// the active provider, so each preset carries its own list; a custom
-/// provider without a user-set `prices` entry has no known price here and its
-/// cost readout is hidden.
-pub const PRICES: &[(&str, f64, f64, f64, &str)] = &[
-    ("deepseek", 0.15, 0.60, DEEPSEEK_CACHE_HIT_PRICE, "USD"),
-    ("openai", 0.15, 0.60, 0.075, "USD"),
-    ("anthropic", 15.0, 75.0, 1.50, "USD"),
-    ("groq", 0.59, 0.79, 0.059, "USD"),
-    ("openrouter", 0.15, 0.60, 0.075, "USD"),
-    ("google", 0.30, 2.50, 0.03, "USD"),
-    ("zai", 0.60, 2.20, 0.06, "USD"),
-    ("vercel", 3.00, 15.0, 0.30, "USD"),
-];
+/// The row for `name`: its preset, else the one every custom server shares.
+pub fn spec(name: &str) -> &'static ProviderSpec {
+    SPECS.iter().find(|s| s.name == name).unwrap_or(&CUSTOM)
+}
+
+/// The presets as (name, base_url, default model) — a view of `SPECS` for
+/// the first-run wizard and the `/config` panel's provider row.
+pub const PROVIDERS: &[(&str, &str, &str)] = &PROVIDER_ROWS;
+
+const PROVIDER_ROWS: [(&str, &str, &str); SPECS.len()] = {
+    let mut rows = [("", "", ""); SPECS.len()];
+    let mut i = 0;
+    while i < SPECS.len() {
+        rows[i] = (SPECS[i].name, SPECS[i].base_url, SPECS[i].default_model);
+        i += 1;
+    }
+    rows
+};
 
 /// The built-in price list for a preset name, if it has one.
 pub fn built_in_prices(name: &str) -> Option<PriceList> {
-    PRICES
-        .iter()
-        .find(|(n, ..)| *n == name)
-        .map(|(_, i, o, c, cur)| PriceList {
-            price_in: *i,
-            price_out: *o,
-            price_cached_in: Some(*c),
-            price_currency: cur.to_string(),
-        })
+    spec(name).prices.map(|p| PriceList {
+        price_in: p.input,
+        price_out: p.output,
+        price_cached_in: Some(p.cached),
+        price_currency: p.currency.to_string(),
+    })
 }
 
-/// Env vars that may supply the API key for `provider`, highest priority
-/// first — only the configured provider's key is ever picked up, so a machine
-/// with several providers' keys exported can't hand the wrong one to this
-/// one. HAIKUCODE_API_KEY is the explicit universal override and always wins.
+/// Env vars that may supply the API key for `provider` (see
+/// `ProviderSpec::key_env`).
 pub(super) fn key_env_vars(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "deepseek" => &["HAIKUCODE_API_KEY", "DEEPSEEK_API_KEY"],
-        "openai" => &["HAIKUCODE_API_KEY", "OPENAI_API_KEY"],
-        "anthropic" => &["HAIKUCODE_API_KEY", "ANTHROPIC_API_KEY"],
-        "groq" => &["HAIKUCODE_API_KEY", "GROQ_API_KEY"],
-        "openrouter" => &["HAIKUCODE_API_KEY", "OPENROUTER_API_KEY"],
-        "google" => &["HAIKUCODE_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY"],
-        "zai" => &["HAIKUCODE_API_KEY", "ZAI_API_KEY", "ZHIPUAI_API_KEY"],
-        "vercel" => &["HAIKUCODE_API_KEY", "AI_GATEWAY_API_KEY"],
-        _ => &["HAIKUCODE_API_KEY"],
-    }
+    spec(provider).key_env
 }
 
 /// Best-known context window (in tokens) for a model id, used when the

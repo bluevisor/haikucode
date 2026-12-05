@@ -45,29 +45,26 @@ pub struct OAuthProvider {
     pub token_extra: Vec<(String, String)>,
 }
 
-/// Built-in defaults, overridable via `HAIKUCODE_OAUTH_<PROVIDER>_<FIELD>` env vars
-/// (e.g. `HAIKUCODE_OAUTH_ANTHROPIC_CLIENT_ID`). Returns None for providers that
-/// don't support subscription login (every provider but openai: API key only).
+/// The provider's OAuth registration from its `ProviderSpec::sub` row,
+/// overridable via `HAIKUCODE_OAUTH_<PROVIDER>_<FIELD>` env vars (e.g.
+/// `HAIKUCODE_OAUTH_OPENAI_CLIENT_ID`). None for providers without a
+/// subscription sign-in (every preset but openai: API key only).
 pub fn provider(name: &str) -> Option<OAuthProvider> {
-    let mut p = match name {
-        "openai" => OAuthProvider {
-            key: "openai".into(),
-            label: "ChatGPT".into(),
-            auth_url: "https://auth.openai.com/oauth/authorize".into(),
-            token_url: "https://auth.openai.com/oauth/token".into(),
-            // Codex CLI's public client id.
-            client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
-            client_secret: String::new(),
-            scope: "openid profile email offline_access".into(),
-            redirect_port: 1455,
-            redirect_path: "/auth/callback".into(),
-            extra: vec![
-                ("prompt".into(), "login".into()),
-                ("id_token_add_organizations".into(), "true".into()),
-            ],
-            token_extra: vec![],
-        },
-        _ => return None,
+    let sub = crate::config::spec(name).sub?;
+    let o = sub.oauth;
+    let pair = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+    let mut p = OAuthProvider {
+        key: name.into(),
+        label: sub.label.into(),
+        auth_url: o.auth_url.into(),
+        token_url: o.token_url.into(),
+        client_id: o.client_id.into(),
+        client_secret: String::new(),
+        scope: o.scope.into(),
+        redirect_port: o.redirect_port,
+        redirect_path: o.redirect_path.into(),
+        extra: o.extra.iter().map(pair).collect(),
+        token_extra: vec![],
     };
     // Env overrides keep reverse-engineered constants fixable without a rebuild.
     let up = name.to_uppercase();
@@ -86,21 +83,23 @@ pub fn provider(name: &str) -> Option<OAuthProvider> {
     Some(p)
 }
 
-/// Provider keys that support subscription login, for help text / completion.
-pub fn supported() -> &'static [&'static str] {
-    &["openai"]
-}
-
 /// Can `name` sign in with a subscription instead of an API key?
 pub fn sub_supported(name: &str) -> bool {
-    supported().contains(&name)
+    crate::config::spec(name).sub.is_some()
 }
 
 /// What the subscription sign-in is called for `name`, for the UI.
 pub fn sub_label(name: &str) -> &'static str {
-    match name {
-        "openai" => "ChatGPT",
-        _ => "subscription",
+    crate::config::spec(name).sub.map_or("subscription", |s| s.label)
+}
+
+/// The sign-in row's text for a provider not yet signed in, e.g. "ChatGPT
+/// subscription (Plus / Pro / Business)": one wording for the TUI and the
+/// first-run wizard.
+pub fn sub_offer(name: &str) -> String {
+    match crate::config::spec(name).sub {
+        Some(s) => format!("{} subscription{}", s.label, s.plans.map(|p| format!(" ({p})")).unwrap_or_default()),
+        None => "subscription".into(),
     }
 }
 

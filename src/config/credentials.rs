@@ -110,7 +110,7 @@ impl Config {
 
     /// Signed in to OpenAI with ChatGPT: requests go to the Codex backend.
     pub fn chatgpt_sub(&self) -> bool {
-        self.provider == "openai" && self.uses_sub()
+        spec(&self.provider).sub.is_some_and(|s| s.codex_backend) && self.uses_sub()
     }
 
     /// The base URL requests go to: the configured one, except where the

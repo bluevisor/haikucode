@@ -22,9 +22,9 @@ impl Config {
             .or_else(|| (self.provider == "deepseek").then_some(0.2))
     }
 
-    /// The protocol to speak: the `api` setting, else Anthropic's own
-    /// Messages API for the anthropic preset, OpenAI's Responses API for the
-    /// openai preset, and chat/completions for everyone else.
+    /// The protocol to speak: the `api` setting, else the provider's own
+    /// (`ProviderSpec::api`: Messages for anthropic, Responses for openai,
+    /// chat/completions for everyone else).
     pub fn api_kind(&self) -> ApiKind {
         if self.chatgpt_sub() {
             return ApiKind::Responses; // the Codex backend speaks only Responses
@@ -33,16 +33,12 @@ impl Config {
             Some("messages" | "anthropic") => ApiKind::Messages,
             Some("responses") => ApiKind::Responses,
             Some("chat" | "chat_completions" | "openai") => ApiKind::Chat,
-            _ => match self.provider.as_str() {
-                "anthropic" => ApiKind::Messages,
-                "openai" => ApiKind::Responses,
-                _ => ApiKind::Chat,
-            },
+            _ => spec(&self.provider).api,
         }
     }
 
     /// The price list that applies to `provider`: the user-set one from
-    /// `prices`, else the built-in `PRICES` table. `None` for a custom server
+    /// `prices`, else the preset's built-in list (`ProviderSpec::prices`). `None` for a custom server
     /// with no known price (its cost readout is hidden).
     pub fn price_list_for(&self, provider: &str) -> Option<PriceList> {
         self.prices.get(provider).cloned().or_else(|| built_in_prices(provider))
@@ -211,7 +207,8 @@ impl Config {
         if let Some(c) = self.custom_providers.iter_mut().find(|c| c.name == self.provider) {
             c.base_url = base_url;
             c.model = model;
-        } else if let Some((_, preset_url, _)) = PROVIDERS.iter().find(|(n, _, _)| *n == self.provider) {
+        } else if is_builtin_provider(&self.provider) {
+            let preset_url = spec(&self.provider).base_url;
             let url = (base_url.trim_end_matches('/') != preset_url.trim_end_matches('/') && !base_url.is_empty())
                 .then_some(base_url);
             self.presets.insert(self.provider.clone(), PresetState { base_url: url, model });

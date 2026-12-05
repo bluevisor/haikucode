@@ -26,10 +26,12 @@ pub use patch::ConfigPatch;
 pub use paths::{adopt_picoder, atomic_write, config_dir, config_dir_label, config_path, history_path, memory_path, sessions_dir, setting, settings_layers, with_lock};
 pub use providers::{
     auth_methods, built_in_prices, coding_plan_label, coding_plan_url, is_builtin_provider, key_url, known_context_window, no_sub_reason,
-    normalize_provider_url, valid_custom_name, AuthMethod, CHATGPT_CODEX_URL, PROVIDERS,
+    normalize_provider_url, spec, valid_custom_name, AuthMethod, CHATGPT_CODEX_URL, PROVIDERS, SPECS,
 };
 use providers::key_env_vars;
 pub use setup::{key_tail, method_short, run_setup};
+#[cfg(test)]
+pub use setup::method_long;
 
 /// One MCP server entry: config.json's `mcp_servers`, or a project's
 /// `.mcp.json` (Claude Code's `mcpServers` shape). A `command` is spawned over
@@ -216,7 +218,7 @@ pub struct Config {
     #[serde(default)]
     pub presets: BTreeMap<String, PresetState>,
     /// User-set price lists, per provider (the cost counter follows the active
-    /// provider). Built-ins fall back to `PRICES`; a custom provider without
+    /// provider). Built-ins fall back to `ProviderSpec::prices`; a custom provider without
     /// one has no known cost and its readout is hidden.
     #[serde(default)]
     pub prices: BTreeMap<String, PriceList>,
@@ -278,7 +280,7 @@ impl ModelSettings {
 
 /// One provider's price list, per 1M tokens. Stored per provider (the
 /// `prices` map in config.json) so the cost counter follows the active
-/// provider; the built-in `PRICES` table covers the presets.
+/// provider; each preset's `ProviderSpec::prices` covers it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PriceList {
     pub price_in: f64,
@@ -481,10 +483,12 @@ fn default_price_currency() -> String {
 
 impl Default for Config {
     fn default() -> Self {
+        // The first preset is the default provider, as the table declares it.
+        let first = &SPECS[0];
         Config {
-            provider: "deepseek".into(),
-            base_url: "https://api.deepseek.com".into(),
-            model: "deepseek-flash".into(),
+            provider: first.name.into(),
+            base_url: first.base_url.into(),
+            model: first.default_model.into(),
             api_key: String::new(),
             api_keys: BTreeMap::new(),
             oauth: BTreeMap::new(),
