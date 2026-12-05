@@ -261,7 +261,7 @@ impl Worker {
             "bash" => {
                 let cmd = s("command");
                 let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
-                let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(120);
+                let timeout = bash_timeout(args);
                 let desc = if background { format!("run in background: {cmd}") } else { format!("run: {cmd}") };
                 if ask && !self.approve(&desc, Some(crate::policy::suggest_rule("bash", cmd))) {
                     let r = "DENIED by user.".to_string();
@@ -513,6 +513,19 @@ impl Call {
     }
 }
 
+/// The longest a foreground bash call may run. Generous on purpose (a full
+/// build on a Pi takes many minutes); it exists because the model's number
+/// reaches `Instant + Duration`, which panics on overflow after the command
+/// has started — leaving its process group running unkilled.
+const BASH_TIMEOUT_MAX: u64 = 3600;
+
+/// Seconds for a foreground bash call: the model's `timeout` (default 120,
+/// a float accepted), held to 1..=BASH_TIMEOUT_MAX.
+fn bash_timeout(args: &Value) -> u64 {
+    let t = args.get("timeout").and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
+    t.unwrap_or(120).clamp(1, BASH_TIMEOUT_MAX)
+}
+
 /// Read-only tools that need no approval, prompt or worker state, so several
 /// from one response can run side by side.
 pub(super) fn parallel_safe(name: &str) -> bool {
@@ -673,6 +686,24 @@ mod tests {
         );
         assert_eq!(policy_targets("bash", &json!({"command": "ls"})), ["ls"]);
         assert!(policy_targets("todo", &json!({"items": []})).is_empty());
+    }
+
+    #[test]
+    fn bash_timeouts_are_clamped_before_they_reach_the_clock() {
+        use serde_json::json;
+        let t = |v: Value| bash_timeout(&json!({"command": "x", "timeout": v}));
+        assert_eq!(bash_timeout(&json!({"command": "x"})), 120);
+        assert_eq!(t(json!(30)), 30);
+        assert_eq!(t(json!(u64::MAX)), BASH_TIMEOUT_MAX, "used to overflow Instant + Duration and panic");
+        assert_eq!(t(json!(1e300)), BASH_TIMEOUT_MAX);
+        assert_eq!(t(json!(0)), 1);
+        assert_eq!(t(json!(-5)), 1);
+        assert_eq!(t(json!(90.5)), 90);
+        assert_eq!(t(json!("soon")), 120);
+        let spec = crate::api::tools_spec_with(&[]);
+        let bash = spec.as_array().unwrap().iter().find(|t| t["function"]["name"] == "bash").unwrap();
+        let desc = bash["function"]["parameters"]["properties"]["timeout"]["description"].as_str().unwrap();
+        assert!(desc.contains(&format!("max {BASH_TIMEOUT_MAX}")), "the advertised limit matches: {desc}");
     }
 
     #[test]

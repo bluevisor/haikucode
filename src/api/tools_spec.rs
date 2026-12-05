@@ -7,7 +7,7 @@ pub fn tools_spec() -> serde_json::Value {
             "type":"object",
             "properties":{
                 "command":{"type":"string","description":"Shell command to run."},
-                "timeout":{"type":"integer","description":"Seconds (default 120). Ignored for background jobs."},
+                "timeout":{"type":"integer","description":"Seconds (default 120, max 3600). Ignored for background jobs; use background for anything longer."},
                 "background":{"type":"boolean","description":"Run detached; returns a job id."}
             },
             "required":["command"]
