@@ -13,6 +13,7 @@ mod disk;
 mod models;
 mod patch;
 mod paths;
+use paths::create_private_dir;
 mod providers;
 mod setup;
 #[cfg(test)]

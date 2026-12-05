@@ -47,6 +47,27 @@ fn atomic_write_keeps_the_targets_file_mode() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A first-ever write (no target yet) must not pass through a 0644 temp:
+/// config.json holds API keys and sign-in tokens.
+#[cfg(unix)]
+#[test]
+fn a_first_atomic_write_is_owner_only_and_the_config_dir_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("haikucode-aw-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    super::create_private_dir(&dir.join("sub")).unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir.join("sub")), 0o700);
+    let path = dir.join("sub/config.json");
+    atomic_write(&path, b"{}").unwrap();
+    assert_eq!(mode(&path), 0o600, "a fresh file starts owner-only");
+    // An existing target keeps the mode its owner chose.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    atomic_write(&path, b"{\"a\":1}").unwrap();
+    assert_eq!(mode(&path), 0o640);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn custom_providers_round_trip_and_keep_their_model() {
     let mut c = Config::default();

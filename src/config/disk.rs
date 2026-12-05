@@ -314,7 +314,7 @@ impl Config {
             return Ok(());
         }
         let dir = config_dir();
-        std::fs::create_dir_all(&dir).context("create config dir")?;
+        create_private_dir(&dir).context("create config dir")?;
         let json = self.to_disk_json();
         let path = config_path();
         atomic_write(&path, serde_json::to_string_pretty(&json)?.as_bytes())
