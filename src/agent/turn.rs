@@ -1,6 +1,6 @@
 //! One user turn: the model/tool loop, Stop hooks, `!cmd` runs and /rewind.
 
-use super::compact::estimate_tokens;
+use super::compact::{estimate_tokens, should_compact};
 use super::tool_calls::parallel_safe;
 use super::{preview, GenerationStats, TurnMark, UiEvent, Worker, AUTO_STEPS};
 use crate::api::{self, Message};
@@ -134,7 +134,7 @@ impl Worker {
             // the estimate. Sub-agents run on their own short-lived history.
             if !quiet && !compact_failed {
                 let used = self.last_prompt.max(estimate_tokens(&self.messages));
-                if used as f64 >= 0.8 * self.ctx_limit().max(1) as f64 {
+                if should_compact(used, self.ctx_limit()) {
                     let _ = self.ui.send(UiEvent::Notice(
                         "context nearly full mid-turn — compacting…".into(),
                     ));
@@ -150,7 +150,7 @@ impl Worker {
                         }
                         // Still over the line: compacting again this turn would
                         // only burn calls (the model re-reads what was summarized).
-                        if estimate_tokens(&self.messages) as f64 >= 0.8 * self.ctx_limit().max(1) as f64 {
+                        if should_compact(estimate_tokens(&self.messages), self.ctx_limit()) {
                             compact_failed = true;
                         }
                     }
