@@ -123,29 +123,59 @@ pub fn with_lock<T>(target: &Path, max_wait: std::time::Duration, f: impl FnOnce
 /// rename over the target. A power loss mid-write (common on a Pi running off an
 /// SD card) then leaves either the intact old file or the complete new one —
 /// never the truncated mix a bare `fs::write` can produce. The temp name is
-/// per-process so two haikucode instances don't clobber each other's temp file.
+/// per-process and per-call so two writers (two haikucode instances, or two
+/// threads of one) never share a temp file.
+///
+/// The temp file is created owner-only (0600) and exclusively, refusing to
+/// follow a symlink: config.json and the token stores hold secrets, and a temp
+/// created with the default 0644 would leave a first-ever write briefly
+/// world-readable. An existing target keeps its own mode across the rename.
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp.{}", std::process::id()));
+    tmp.push(format!(".tmp.{}.{n}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        // Keep the target's mode (config.json is 0600 — it holds API keys):
-        // a fresh temp file would otherwise come up 0644 and the rename would
-        // silently widen the permissions.
+    let result = (|| {
+        let mut f = open_private_new(&tmp)?;
         if let Ok(meta) = std::fs::metadata(path) {
-            let _ = f.set_permissions(meta.permissions());
+            f.set_permissions(meta.permissions())?;
         }
         f.write_all(data)?;
         f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
+    result
+}
+
+/// Create `path` for writing: exclusively (an existing file or symlink there
+/// is an error, never followed or truncated) and owner-only on unix.
+fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    o.open(path)
+}
+
+/// Create `dir` (and missing parents) owner-only on unix: the config dir
+/// holds keys, sessions and memory. An existing directory keeps its mode.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
 }
 
 /// Every settings document that can carry `permissions` / `hooks`, lowest

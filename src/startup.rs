@@ -182,11 +182,7 @@ pub(super) fn start_perm(cfg: &Config, auto: bool) -> u8 {
     if auto {
         return agent::PERM_AUTO;
     }
-    match cfg.permission.as_str() {
-        "yolo" | "bypass" | "auto" => agent::PERM_AUTO,
-        "plan" => agent::PERM_PLAN,
-        _ => agent::PERM_ASK,
-    }
+    cfg.permission.flag()
 }
 
 /// Chains onto the hook `ratatui::init` installed (it restores the terminal).
@@ -237,17 +233,15 @@ pub(super) fn run_tui(
     let console = ui::detect_ascii();
     let status = status_lines(&cfg, console);
     let history = load_history();
+    let loaded = history.len();
     // Capture UI-relevant config before the worker takes ownership of `cfg`.
-    let ui_cfg_model = cfg.model.clone();
-    let ui_cfg_theme = cfg.theme.clone();
-    let ctx_limit = cfg.effective_context_window();
     let settings = cfg.clone();
     let perm_start = start_perm(&cfg, auto);
 
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiEvent>();
     // Wire up sudo askpass before the worker exists (it mutates process env).
     askpass::setup(ui_tx.clone());
-    let h = agent::spawn(cfg, messages, perm_start, Some(session), ui_tx);
+    let h = agent::spawn(cfg, messages, perm_start, Some(session), ui_tx, None);
 
     let mut terminal = match ui::setup_terminal() {
         Ok(t) => t,
@@ -259,10 +253,7 @@ pub(super) fn run_tui(
     install_panic_hook(console);
     let mut app = ui::App::new(
         ui::UiConfig {
-            model: ui_cfg_model,
-            theme: ui_cfg_theme,
             ascii: console,
-            ctx_limit,
             perm: h.shared.perm.clone(),
             settings,
         },
@@ -284,7 +275,11 @@ pub(super) fn run_tui(
         eprintln!("ui error: {e}");
     }
 
-    save_history(app.history());
+    // Only this session's prompts: the loaded ones are already on disk.
+    let new = app.history().get(loaded..).unwrap_or_default();
+    if let Err(e) = append_history(&config::history_path(), new) {
+        eprintln!("couldn't save the prompt history: {e}");
+    }
     h.shared.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = h.cmd_tx.send(WorkerCmd::Quit);
     let _ = h.join.join();
@@ -311,9 +306,22 @@ pub(super) fn parse_history(s: &str) -> Vec<String> {
     }
 }
 
-fn save_history(history: &[String]) {
-    let _ = std::fs::create_dir_all(config::config_dir());
-    let _ = std::fs::write(config::history_path(), format_history(history));
+/// Add this session's prompts after what's on disk now, under the file's lock
+/// and with an atomic write. Writing the session's whole list (as loaded at
+/// startup, plus its own prompts) dropped every prompt another instance had
+/// saved meanwhile, and a crash mid-write could truncate the file.
+pub(super) fn append_history(path: &std::path::Path, new: &[String]) -> std::io::Result<()> {
+    if new.is_empty() {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    config::with_lock(path, std::time::Duration::from_secs(2), || {
+        let mut all = std::fs::read_to_string(path).map(|s| parse_history(&s)).unwrap_or_default();
+        all.extend_from_slice(new);
+        config::atomic_write(path, format_history(&all).as_bytes())
+    })?
 }
 
 pub(super) fn format_history(history: &[String]) -> String {

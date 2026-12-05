@@ -98,7 +98,6 @@ pub fn run_setup() -> Result<Config> {
     } else {
         cfg.auth_modes.insert(prov.clone(), method.id().to_string());
     }
-    cfg.sync_auth_mode();
     match method {
         AuthMethod::Api | AuthMethod::Plan => {
             if let Some(url) = key_url(&prov, method == AuthMethod::Plan) {
@@ -183,9 +182,6 @@ pub fn run_setup() -> Result<Config> {
             base_url: cfg.base_url.clone(),
             model: cfg.model.clone(),
         });
-    }
-    if !cfg.context_window_explicit {
-        cfg.context_window = known_context_window(&cfg.model);
     }
     cfg.save()?;
     println!(

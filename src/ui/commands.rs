@@ -134,7 +134,7 @@ impl App {
         match cmd {
             "model" => {
                 if let Some(arg) = _arg {
-                    let _ = h.cmd_tx.send(WorkerCmd::SetModel(arg.to_string()));
+                    self.patch(ConfigPatch::Model(arg.to_string()), h);
                 } else {
                     let _ = h.cmd_tx.send(WorkerCmd::ListModels);
                     self.mode = Mode::Select;
@@ -152,13 +152,12 @@ impl App {
             "provider" => self.provider_command(_arg, h),
             "effort" => match _arg {
                 Some(a) => {
-                    let level = crate::config::normalize_reasoning(a);
-                    if level == "auto" && !a.eq_ignore_ascii_case("auto") {
+                    if let Some(level) = crate::config::Reasoning::parse(a) {
+                        self.set_reasoning(level, h);
+                        self.push(Kind::Notice, format!("reasoning effort: {level}"));
+                    } else {
                         self.push(Kind::ErrorK, format!("unknown effort '{a}'"));
                         self.show_options("/effort");
-                    } else {
-                        self.set_reasoning(&level, h);
-                        self.push(Kind::Notice, format!("reasoning effort: {level}"));
                     }
                 }
                 None => {
@@ -265,7 +264,7 @@ impl App {
                     }
                 };
                 let next = if on { crate::agent::PERM_AUTO } else { crate::agent::PERM_ASK };
-                self.set_perm(next);
+                self.set_perm(next, h);
                 self.push(Kind::Notice, format!("permissions: {}", perm_name(self.perm())));
             }
             "mcp" => {
@@ -285,23 +284,23 @@ impl App {
                 if let Some(name) = _arg {
                     let p = palette_by_name(name);
                     self.set_palette(p);
-                    crate::config::Config::persist_theme(p.name);
+                    self.patch(ConfigPatch::Theme(p.name.to_string()), h);
                     self.push(Kind::Notice, format!("theme set to {}", p.name));
                 } else {
                     let current = THEMES
                         .iter()
-                        .position(|&n| n == self.palette.name)
+                        .position(|&n| n == self.settings.theme)
                         .unwrap_or(0);
-                    self.preview_theme(current, self.palette.name.to_string());
+                    self.preview_theme(current, self.settings.theme.clone());
                 }
             }
             "statusline" => match _arg.map(str::trim).filter(|a| !a.is_empty()) {
                 None => self.open_statusline_picker(),
                 Some(a) if a.eq_ignore_ascii_case("reset") || a.eq_ignore_ascii_case("default") => {
-                    self.set_statusline(statusline::DEFAULT.iter().map(|s| s.to_string()).collect())
+                    self.set_statusline(statusline::DEFAULT.iter().map(|s| s.to_string()).collect(), h)
                 }
                 Some(a) => match statusline::parse(a) {
-                    Ok(list) => self.set_statusline(list),
+                    Ok(list) => self.set_statusline(list, h),
                     Err(e) => {
                         self.push(Kind::ErrorK, format!("/statusline: {e}"));
                         self.show_options("/statusline");
@@ -332,9 +331,9 @@ impl App {
                 }
             },
             "thinking" => match _arg.map(str::to_ascii_lowercase).as_deref() {
-                None => self.toggle_thinking(),
-                Some("full" | "on") if !self.show_thinking => self.toggle_thinking(),
-                Some("brief" | "off") if self.show_thinking => self.toggle_thinking(),
+                None => self.toggle_thinking(h),
+                Some("full" | "on") if !self.settings.show_thinking => self.toggle_thinking(h),
+                Some("brief" | "off") if self.settings.show_thinking => self.toggle_thinking(h),
                 Some("full" | "on" | "brief" | "off") => {}
                 Some(other) => {
                     self.push(Kind::ErrorK, format!("unknown option '{other}'"));
@@ -506,9 +505,8 @@ impl App {
     }
 
     /// Change the reasoning setting: live in the worker, persisted, and shown.
-    pub(super) fn set_reasoning(&mut self, level: &str, h: &Handles) {
-        self.settings.reasoning = level.to_string();
-        let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::Reasoning(level.to_string())));
+    pub(super) fn set_reasoning(&mut self, level: crate::config::Reasoning, h: &Handles) {
+        self.patch(ConfigPatch::Reasoning(level), h);
     }
 
     pub(super) fn cost_lines(&self) -> Vec<String> {
@@ -556,7 +554,7 @@ impl App {
             format!("Haiku Code {}", env!("CARGO_PKG_VERSION")),
             format!(
                 "model:       {} ({} · {})",
-                self.model_info,
+                self.settings.model,
                 self.settings.provider,
                 crate::config::method_short(&self.settings.provider, self.settings.auth())
             ),

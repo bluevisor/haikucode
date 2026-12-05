@@ -2,7 +2,7 @@
 
 use super::compact::{estimate_tokens, should_compact};
 use super::tool_calls::parallel_safe;
-use super::{preview, GenerationStats, TurnMark, UiEvent, Worker, AUTO_STEPS};
+use super::{preview, GenerationStats, TurnMark, UiEvent, Worker};
 use crate::api::{self, Message};
 use crate::hooks::Outcome;
 use crate::tools;
@@ -116,11 +116,7 @@ impl Worker {
     /// but tool activity still shows so the user can follow along and approve.
     pub(super) fn run_loop(&mut self) -> String {
         let quiet = self.quiet;
-        let max = if self.cfg.max_tool_calls == 0 {
-            AUTO_STEPS
-        } else {
-            self.cfg.max_tool_calls as usize
-        };
+        let max = self.cfg.max_steps();
         // A failed or fruitless mid-turn compaction isn't retried every step.
         let mut compact_failed = false;
         for _ in 0..max {

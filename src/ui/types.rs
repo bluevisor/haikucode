@@ -242,9 +242,9 @@ pub enum Mode {
     /// highlighted theme index; `prev` is the theme to restore if cancelled.
     ThemeSelect { cursor: usize, prev: String },
     /// The `/statusline` picker: every segment with whether it's shown, in
-    /// display order. The status row previews it live; `prev` is restored on
-    /// Esc.
-    StatuslineSelect { cursor: usize, items: Vec<(String, bool)>, prev: Vec<String> },
+    /// display order. The status row previews it live; Esc leaves the saved
+    /// row as it was.
+    StatuslineSelect { cursor: usize, items: Vec<(String, bool)> },
     /// Masked sudo password entry, requested by the askpass helper. `prompt` is
     /// the text sudo asked with (e.g. "[sudo] password for user:").
     Password { prompt: String },
@@ -285,27 +285,62 @@ pub enum AuthChoice {
     NoKey,
 }
 
+/// Which provider the `/provider` wizard is setting up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftKind {
+    /// A known provider (a preset or a saved custom one): sign-in and model.
+    #[default]
+    Preset,
+    /// A new custom provider: name, address, sign-in and model.
+    NewCustom,
+    /// A saved custom provider: keeps its name, starts at its address.
+    EditCustom,
+}
+
+impl DraftKind {
+    /// Adding or editing a custom provider (it has name/address steps).
+    pub fn custom(self) -> bool {
+        self != DraftKind::Preset
+    }
+}
+
+/// What committing the wizard does to the provider's saved API key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum KeyEdit {
+    /// Leave it as it is.
+    #[default]
+    Keep,
+    /// Save this key.
+    Set(String),
+    /// Remove it (No key on a server that had one).
+    Clear,
+}
+
+/// Where the wizard is, between its typed and picked steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftPhase {
+    /// Asking the user (a typed step or a picker).
+    #[default]
+    Collecting,
+    /// A browser sign-in is in flight.
+    SigningIn,
+    /// Set up and switched; waiting on the server's model list.
+    WaitingModels,
+}
+
 /// What the `/provider` wizard has collected so far.
 #[derive(Clone, Debug, Default)]
 pub struct ProviderDraft {
-    /// True while adding or editing a custom provider; false when setting up a known one.
-    pub adding: bool,
-    /// Editing a saved provider keeps its name and starts at its address.
-    pub editing: bool,
-    /// An explicit '-' answer removes the saved key on commit.
-    pub clear_key: bool,
+    pub kind: DraftKind,
+    pub phase: DraftPhase,
+    pub key: KeyEdit,
     pub name: String,
     pub base_url: String,
-    pub api_key: String,
     pub model: String,
     /// The sign-in method chosen.
     pub method: AuthMethod,
     /// The sign-in step's rows, parallel to its picker's items.
     pub choices: Vec<AuthChoice>,
-    /// A browser sign-in is in flight.
-    pub signing_in: bool,
-    /// Set up and switched; waiting on the server's model list.
-    pub waiting_models: bool,
     /// Why the last answer was refused, shown under the prompt.
     pub error: Option<String>,
 }
@@ -389,14 +424,13 @@ impl Picker {
     }
 }
 
-/// Everything the UI needs from config, captured before the worker consumes it.
+/// What the UI starts from that isn't a setting: the terminal's glyph mode
+/// and the shared permission flag. Everything else (model, theme, window,
+/// brief view, status row) is read from `settings`.
 pub struct UiConfig {
-    pub model: String,
-    pub theme: String,
     pub ascii: bool,
-    pub ctx_limit: u32,
     pub perm: std::sync::Arc<std::sync::atomic::AtomicU8>,
-    /// Snapshot for the `/config` panel; kept in sync as patches are sent.
+    /// The UI's copy of the config; every change goes through `App::patch`.
     pub settings: crate::config::Config,
 }
 
@@ -466,6 +500,12 @@ mod picker_tests {
             action: PickAction::Model,
             hint: None,
         }
+    }
+
+    #[test]
+    fn only_custom_drafts_have_name_and_address_steps() {
+        assert!(!DraftKind::Preset.custom());
+        assert!(DraftKind::NewCustom.custom() && DraftKind::EditCustom.custom());
     }
 
     #[test]

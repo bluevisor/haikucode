@@ -18,7 +18,7 @@
 //! every field can be overridden at runtime via env vars (see `provider`) so a
 //! breakage is fixable without a recompile.
 
-use crate::config::OAuthToken;
+use crate::config::{now_unix, OAuthToken};
 use anyhow::{anyhow, bail, Result};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -255,7 +255,7 @@ fn post_token(url: &str, form: &[(&str, &str)]) -> Result<OAuthToken> {
     }
     let refresh = v.get("refresh_token").and_then(|x| x.as_str()).unwrap_or_default();
     let expires_in = v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(0);
-    let expires_at = if expires_in > 0 { now_unix() + expires_in } else { 0 };
+    let expires_at = (expires_in > 0).then(|| now_unix() + expires_in);
     // OpenAI returns the ChatGPT account id inside the id_token JWT claims; other
     // providers may expose it directly. Best-effort — empty when absent.
     let account_id = v
@@ -397,15 +397,9 @@ fn open_browser(url: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Self-contained primitives (no crates): time, RNG, base64url, SHA-256, pct.
+// Self-contained primitives (no crates): RNG, base64url, SHA-256, pct.
 // ---------------------------------------------------------------------------
 
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 /// `len` random bytes, base64url-encoded (no padding). Uses the OS CSPRNG.
 fn rand_b64url(len: usize) -> String {

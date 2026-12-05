@@ -208,7 +208,6 @@ pub struct App {
     /// The tool the agent is running (from ToolStart until its result), for
     /// the prompt's activity marker.
     tool_running: Option<String>,
-    model_info: String,
     last_models: Vec<String>,
     /// The current session ("id — label"), for /status.
     session_label: String,
@@ -241,8 +240,6 @@ pub struct App {
     disp_cache_tver: u64,
     /// (show_thinking, awaiting approval) the cache was built for.
     disp_cache_view: (bool, bool),
-    /// Full reasoning/tool output/diffs (true) or thinking summaries (false).
-    show_thinking: bool,
     /// Bumped on every transcript-content or palette change to invalidate
     /// `disp_cache`. (`single_width`/`glyphs` are fixed at construction.)
     tver: u64,
@@ -281,8 +278,6 @@ pub struct App {
     /// edits/auto-commits change the dirty state mid-session.
     git_head: Option<(String, bool)>,
     git_checked_at: Option<Instant>,
-    /// The first status row's segments, in order (`/statusline`).
-    statusline: Vec<String>,
     /// Minute last drawn by the `time` segment, so the clock redraws when it
     /// turns even while nothing else changes; checked at most once a second.
     clock_min: i32,
@@ -384,7 +379,6 @@ fn palette_for(theme: &str) -> Palette {
 impl App {
     pub fn new(cfg: UiConfig, history: Vec<String>) -> App {
         let hist_idx = history.len();
-        let segments = statusline::effective(&cfg.settings.statusline);
         let mut app = App {
             transcript: Vec::new(),
             banner_status: Vec::new(),
@@ -429,7 +423,6 @@ impl App {
             spin_counter: 0,
             busy_since: None,
             tool_running: None,
-            model_info: cfg.model,
             last_models: Vec::new(),
             session_label: String::new(),
             should_quit: false,
@@ -442,15 +435,15 @@ impl App {
                 || matches!(std::env::var("TERM").as_deref(), Ok("linux")),
             glyphs: if cfg.ascii { GLYPHS_A } else { GLYPHS_U },
             ascii: cfg.ascii,
-            palette: palette_for(&cfg.theme),
+            palette: palette_for(&cfg.settings.theme),
             disp_cache: Vec::new(),
             disp_cache_width: usize::MAX,
             disp_cache_tver: u64::MAX,
             disp_cache_view: (false, false),
-            show_thinking: cfg.settings.show_thinking,
             tver: 0,
             perm: cfg.perm,
-            ctx_limit: cfg.ctx_limit.max(1),
+            // The worker announces the window it finds (ContextLimit).
+            ctx_limit: cfg.settings.effective_context_window().max(1),
             last_prompt_tokens: 0,
             sess_prompt: 0,
             sess_completion: 0,
@@ -462,7 +455,6 @@ impl App {
             cwd_label: cwd_label(),
             git_head: None,
             git_checked_at: None,
-            statusline: segments,
             clock_min: -1,
             clock_checked: None,
             appr_rule: None,

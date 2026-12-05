@@ -21,18 +21,13 @@ impl Worker {
         if let Ok(mut d) = self.ctx_detected.lock() {
             *d = None;
         }
-        if let Some(n) = self.cfg.model_context_window() {
-            let _ = self.ui.send(UiEvent::ContextLimit(n));
-            return;
-        }
-        if self.cfg.context_window_explicit {
-            // Re-announce it: the previous model may have had its own entry.
-            let _ = self.ui.send(UiEvent::ContextLimit(self.cfg.context_window));
-            return;
-        }
-        let table = crate::config::known_context_window(&self.cfg.model);
-        self.cfg.context_window = table;
+        // The table's guess, or the user's pin (announced either way: the
+        // previous model may have had another).
+        let table = self.cfg.effective_context_window();
         let _ = self.ui.send(UiEvent::ContextLimit(table));
+        if self.cfg.pinned_context_window().is_some() {
+            return;
+        }
         let ui = self.ui.clone();
         let cfg = self.cfg.clone();
         let detected = self.ctx_detected.clone();
@@ -54,23 +49,26 @@ impl Worker {
         });
     }
 
-    /// The context window auto-compaction sizes against: the model's own
-    /// entry, else a user-pinned value, else what the provider advertised for
-    /// this model, else the table.
+    /// A window already looked up for the current model (the one-shot does
+    /// it before its first turn): use it, as a finished detection would.
+    pub(super) fn seed_context_window(&mut self, n: u32) {
+        self.ctx_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut d) = self.ctx_detected.lock() {
+            *d = Some((Self::ctx_key(&self.cfg), n));
+        }
+        let _ = self.ui.send(UiEvent::ContextLimit(self.ctx_limit()));
+    }
+
+    /// The context window auto-compaction sizes against: the user's pin,
+    /// else what the provider advertised for this model, else the table
+    /// (see `Config::effective_context_window_with`).
     pub(super) fn ctx_limit(&self) -> u32 {
-        if let Some(n) = self.cfg.model_context_window() {
-            return n;
-        }
-        if !self.cfg.context_window_explicit {
-            if let Ok(d) = self.ctx_detected.lock() {
-                if let Some((key, n)) = d.as_ref() {
-                    if *key == Self::ctx_key(&self.cfg) {
-                        return *n;
-                    }
-                }
-            }
-        }
-        self.cfg.context_window
+        let detected = self
+            .ctx_detected
+            .lock()
+            .ok()
+            .and_then(|d| d.as_ref().filter(|(key, _)| *key == Self::ctx_key(&self.cfg)).map(|(_, n)| *n));
+        self.cfg.effective_context_window_with(detected)
     }
 
     /// Auto-compact when the last prompt crossed the threshold (see

@@ -26,7 +26,11 @@ impl Worker {
         let Some(path) = &self.session else { return };
         // Atomic writes: a power loss mid-save must not corrupt the session
         // `--continue` depends on — the previous turn's file stays intact.
-        let _ = crate::sessions::save(&crate::sessions::Store::here(), path, &self.slim_messages());
+        // A failed save used to vanish, and `--continue` later resumed an
+        // older turn with no hint why.
+        if let Err(e) = crate::sessions::save(&crate::sessions::Store::here(), path, &self.slim_messages()) {
+            let _ = self.ui.send(UiEvent::Error(format!("couldn't save this session: {e}")));
+        }
     }
 
     /// "id — label" of the current session, for /status.

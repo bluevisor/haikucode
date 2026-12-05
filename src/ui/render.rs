@@ -45,11 +45,9 @@ impl App {
         end
     }
 
-    pub(super) fn toggle_thinking(&mut self) {
-        self.show_thinking = !self.show_thinking;
-        self.settings.show_thinking = self.show_thinking;
-        Config::persist_show_thinking(self.show_thinking);
-        let what = if self.show_thinking { "full thinking and tool output" } else { "thinking summaries and live activity (ctrl+t for details)" };
+    pub(super) fn toggle_thinking(&mut self, h: &Handles) {
+        self.patch(ConfigPatch::ShowThinking(!self.settings.show_thinking), h);
+        let what = if self.settings.show_thinking { "full thinking and tool output" } else { "thinking summaries and live activity (ctrl+t for details)" };
         self.push(Kind::Notice, format!("showing {what}"));
     }
 
@@ -74,8 +72,8 @@ impl App {
     }
 
     pub fn welcome(&mut self) {
-        let model = self.model_info.clone();
-        self.push(Kind::Notice, format!("Haiku Code ({model}) — theme: {} · type a task, or /help for commands", self.palette.name));
+        let model = self.settings.model.clone();
+        self.push(Kind::Notice, format!("Haiku Code ({model}) — theme: {} · type a task, or /help for commands", self.settings.theme));
     }
 
     pub fn note(&mut self, s: String) {
@@ -379,7 +377,7 @@ impl App {
     }
 
     pub(super) fn ensure_display_cache(&mut self, width: usize) {
-        let view = (self.show_thinking, matches!(self.mode, Mode::Approval(_)));
+        let view = (self.settings.show_thinking, matches!(self.mode, Mode::Approval(_)));
         if self.disp_cache_width == width && self.disp_cache_tver == self.tver && self.disp_cache_view == view {
             return;
         }
@@ -387,7 +385,7 @@ impl App {
         let mut i = 0;
         while i < self.transcript.len() {
             let t = &self.transcript[i];
-            if !self.show_thinking && brief::is_work(t.kind) {
+            if !self.settings.show_thinking && brief::is_work(t.kind) {
                 i = self.render_brief_run(&mut out, i, width, view.1);
                 continue;
             }
@@ -426,11 +424,11 @@ impl App {
         if !self.live_reasoning.trim().is_empty() {
             // In brief view a blank between work entries is absorbed into the
             // run's summary, so don't reserve one here either.
-            let absorbed = !self.show_thinking && prev.is_some_and(brief::is_work);
+            let absorbed = !self.settings.show_thinking && prev.is_some_and(brief::is_work);
             if prev.is_some_and(|p| needs_sep(p, Kind::Reasoning)) && !absorbed {
                 out.push(Line::default());
             }
-            if self.show_thinking {
+            if self.settings.show_thinking {
                 render_tline(&mut out, Kind::Reasoning, &self.live_reasoning, true, None, width, self.glyphs, &self.palette, self.single_width);
             } else {
                 out.push(self.brief_row("", &self.live_reasoning, width, true));

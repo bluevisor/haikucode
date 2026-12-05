@@ -3,6 +3,48 @@
 
 use super::*;
 
+/// How long a save waits for another instance's write (or sign-in refresh,
+/// which holds the lock across one HTTP round trip) before giving up.
+const CONFIG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Every top-level config.json key `absorb_disk` reads into a typed field —
+/// including legacy keys it folds into newer ones and doesn't write back
+/// (`model_context_windows`, `thinking`, `api`, the old global `auth_mode`).
+/// Any other key is unknown here and carried through verbatim in `extra`.
+pub(super) const MODELED_KEYS: &[&str] = &[
+    "provider",
+    "base_url",
+    "model",
+    "api_keys",
+    "api_key",
+    "oauth",
+    "theme",
+    "context_window",
+    "models",
+    "model_context_windows",
+    "price_in",
+    "price_out",
+    "price_cached_in",
+    "price_currency",
+    "mcp_servers",
+    "update_check",
+    "show_thinking",
+    "auto_commit",
+    "statusline",
+    "thinking",
+    "permission",
+    "auth_mode",
+    "auth_modes",
+    "max_tool_calls",
+    "temperature",
+    "reasoning",
+    "apis",
+    "api",
+    "prices",
+    "presets",
+    "custom_providers",
+];
+
 impl Config {
     /// Read config.json leniently: each known field is merged independently,
     /// so one malformed field (a typo in mcp_servers, say) can't reset the
@@ -27,29 +69,11 @@ impl Config {
                 }
             }
         }
-        // Subscription-login tokens (one per provider).
-        // One malformed entry must not take its siblings with it: parse
-        // entry by entry, and keep the raw block in `extra` so a later
-        // model/theme rewrite preserves the broken entry verbatim
-        // instead of dropping the whole map from disk.
-        if let Some(m) = v.get("oauth") {
-            let mut broken = false;
-            if let Some(obj) = m.as_object() {
-                for (k, val) in obj {
-                    match serde_json::from_value::<OAuthToken>(val.clone()) {
-                        Ok(t) => {
-                            cfg.oauth.insert(k.clone(), t);
-                        }
-                        Err(_) => broken = true,
-                    }
-                }
-            } else {
-                broken = true;
-            }
-            if broken {
-                cfg.extra.insert("oauth".into(), m.clone());
-            }
-        }
+        // Subscription-login tokens (one per provider). One malformed entry
+        // must not take its siblings with it: see `absorb_section`.
+        cfg.absorb_section(v, "oauth", |val| serde_json::from_value::<OAuthToken>(val.clone()).ok(), |c, k, t| {
+            c.oauth.insert(k, t);
+        });
         // Legacy single api_key field — use as fallback for the current
         // provider if no per-provider entry exists.
         if let Some(s) = v.get("api_key").and_then(|x| x.as_str()) {
@@ -63,29 +87,17 @@ impl Config {
             // so a hand-edited config can't cause a broken UI.
             cfg.theme = if crate::ui::is_theme_name(&s) { s } else { default_theme() };
         }
+        // 0 is auto, like an absent key: pinning it made every turn compact.
         if let Some(n) = v.get("context_window").and_then(|x| x.as_u64()) {
-            cfg.context_window = n as u32;
-            cfg.context_window_explicit = true;
+            cfg.context_window = std::num::NonZeroU32::new(n.min(u32::MAX as u64) as u32);
         }
         // Per-model overrides; one malformed entry is skipped on its own.
-        if let Some(m) = v.get("models") {
-            match m.as_object() {
-                Some(obj) => {
-                    for (k, val) in obj {
-                        match serde_json::from_value::<ModelSettings>(val.clone()) {
-                            Ok(mut ms) => {
-                                ms.context_window = ms.context_window.filter(|n| *n > 0);
-                                if !ms.is_empty() {
-                                    cfg.models.insert(k.clone(), ms);
-                                }
-                            }
-                            Err(e) => eprintln!("config: models[{k:?}] is malformed ({e}) and was skipped"),
-                        }
-                    }
-                }
-                None => eprintln!("config: models is not an object and was ignored"),
+        cfg.absorb_section(v, "models", |val| serde_json::from_value::<ModelSettings>(val.clone()).ok(), |c, k, mut ms| {
+            ms.context_window = ms.context_window.filter(|n| *n > 0);
+            if !ms.is_empty() {
+                c.models.insert(k, ms);
             }
-        }
+        });
         // Legacy (pre-`models`): a bare per-model context-window map.
         if let Some(obj) = v.get("model_context_windows").and_then(|m| m.as_object()) {
             for (k, val) in obj {
@@ -109,27 +121,9 @@ impl Config {
             .and_then(|x| x.as_str())
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty());
-        if let Some(m) = v.get("mcp_servers") {
-            let mut broken = false;
-            if let Some(obj) = m.as_object() {
-                for (k, val) in obj {
-                    match McpServerConfig::parse(val) {
-                        Some(c) => {
-                            cfg.mcp_servers.insert(k.clone(), c);
-                        }
-                        None => {
-                            eprintln!("config: mcp_servers.{k} is malformed and was skipped");
-                            broken = true;
-                        }
-                    }
-                }
-            } else {
-                broken = true;
-            }
-            if broken {
-                cfg.extra.insert("mcp_servers".into(), m.clone());
-            }
-        }
+        cfg.absorb_section(v, "mcp_servers", McpServerConfig::parse, |c, k, m| {
+            c.mcp_servers.insert(k, m);
+        });
         if let Some(b) = v.get("update_check").and_then(|x| x.as_bool()) {
             cfg.update_check = b;
         }
@@ -149,11 +143,11 @@ impl Config {
         // the user never actually had.
         if let Some(true) = v.get("thinking").and_then(|x| x.as_bool()) {
             if matches!(cfg.provider.as_str(), "deepseek" | "zai") {
-                cfg.reasoning = "medium".into();
+                cfg.reasoning = Reasoning::Medium;
             }
         }
         if let Some(s) = v.get("permission").and_then(|x| x.as_str()) {
-            cfg.permission = s.to_string();
+            cfg.permission = PermMode::parse(s);
         }
         // The old global `auth_mode` is deliberately not read: it predates
         // per-provider sign-in, and a stale "sub" would follow every provider.
@@ -165,13 +159,13 @@ impl Config {
             }
         }
         if let Some(n) = v.get("max_tool_calls").and_then(|x| x.as_u64()) {
-            cfg.max_tool_calls = n as u32;
+            cfg.max_tool_calls = std::num::NonZeroU32::new(n.min(u32::MAX as u64) as u32);
         }
         if let Some(t) = v.get("temperature").and_then(|x| x.as_f64()) {
             cfg.temperature = Some(t);
         }
         if let Some(r) = v.get("reasoning").and_then(|x| x.as_str()) {
-            cfg.reasoning = normalize_reasoning(r);
+            cfg.reasoning = Reasoning::from(r);
         }
         if let Some(obj) = v.get("apis").and_then(|x| x.as_object()) {
             for (k, a) in obj {
@@ -187,26 +181,9 @@ impl Config {
             cfg.apis.entry(provider).or_insert_with(|| a.to_string());
         }
         // Per-provider price lists (the cost counter follows the provider).
-        // One malformed entry must not take its siblings with it; the raw
-        // block goes to `extra` so a rewrite keeps it verbatim.
-        if let Some(m) = v.get("prices") {
-            let mut broken = false;
-            if let Some(obj) = m.as_object() {
-                for (k, val) in obj {
-                    match serde_json::from_value::<PriceList>(val.clone()) {
-                        Ok(p) => {
-                            cfg.prices.insert(k.clone(), p);
-                        }
-                        Err(_) => broken = true,
-                    }
-                }
-            } else {
-                broken = true;
-            }
-            if broken {
-                cfg.extra.insert("prices".into(), m.clone());
-            }
-        }
+        cfg.absorb_section(v, "prices", |val| serde_json::from_value::<PriceList>(val.clone()).ok(), |c, k, p| {
+            c.prices.insert(k, p);
+        });
         if let Some(obj) = v.get("presets").and_then(|x| x.as_object()) {
             for (k, val) in obj {
                 if !is_builtin_provider(k) {
@@ -231,42 +208,110 @@ impl Config {
         cfg.adopt_active_custom();
         // Legacy: the single top-level price list belonged to the provider
         // active when it was written. Fold it into the per-provider map so
-        // switching providers and back keeps it.
-        let legacy = PriceList {
-            price_in: legacy_in.unwrap_or_else(default_price_in),
-            price_out: legacy_out.unwrap_or_else(default_price_out),
-            price_cached_in: legacy_cached,
-            price_currency: legacy_currency.unwrap_or_else(default_price_currency),
-        };
-        if !cfg.prices.contains_key(&cfg.provider)
-            && (legacy.price_in != default_price_in()
-                || legacy.price_out != default_price_out()
-                || legacy.price_currency != default_price_currency()
-                || legacy.price_cached_in.is_some())
-        {
-            let mut list = legacy;
-            // Legacy files predate the per-provider cache price: keep the
-            // built-in one (e.g. DeepSeek's 0.003 cache-hit price).
-            if list.price_cached_in.is_none() {
-                list.price_cached_in = built_in_prices(&cfg.provider).and_then(|b| b.price_cached_in);
-            }
+        // switching providers and back keeps it — but only when the file
+        // actually carries one of those keys: inventing a list from defaults
+        // would freeze today's built-in prices as if the user had set them.
+        let legacy_present = legacy_in.is_some() || legacy_out.is_some() || legacy_cached.is_some() || legacy_currency.is_some();
+        if legacy_present && !cfg.prices.contains_key(&cfg.provider) {
+            // A field the file lacks keeps what the provider would have
+            // anyway: its built-in value (e.g. DeepSeek's 0.003 cache-hit
+            // price, which legacy files predate), else the old global default.
+            let base = built_in_prices(&cfg.provider);
+            let list = PriceList {
+                price_in: legacy_in.or(base.as_ref().map(|b| b.price_in)).unwrap_or_else(default_price_in),
+                price_out: legacy_out.or(base.as_ref().map(|b| b.price_out)).unwrap_or_else(default_price_out),
+                price_cached_in: legacy_cached.or(base.as_ref().and_then(|b| b.price_cached_in)),
+                price_currency: legacy_currency.unwrap_or_else(default_price_currency),
+            };
             cfg.prices.insert(cfg.provider.clone(), list);
         }
-        for key in [
-            "permissions",
-            "hooks",
-            "auto_bump_version",
-            "shared_skills",
-            "sandbox",
-            "sandbox_network",
-            "sandbox_allow_write",
-            "web_search",
-            "web_search_url",
-            "web_search_key",
-        ] {
-            if let Some(x) = v.get(key) {
-                cfg.extra.insert(key.to_string(), x.clone());
+        // A stored list identical to the built-in one is not a user choice:
+        // older versions wrote the built-in prices back as legacy top-level
+        // fields, and the fold above then stored them as if user-set, so a
+        // later change to the built-in table never reached that provider.
+        cfg.drop_built_in_price_copies();
+        // Everything else is carried through untouched: settings other parts
+        // read straight from the file (`permissions`, `hooks`, `sandbox`,
+        // `web_search`, …) and keys a newer version added. A rewrite must
+        // never drop a key just because this list wasn't updated.
+        if let Some(obj) = v.as_object() {
+            for (k, x) in obj {
+                if !MODELED_KEYS.contains(&k.as_str()) {
+                    cfg.extra.insert(k.clone(), x.clone());
+                }
             }
+        }
+    }
+
+    /// Read one keyed section (`oauth`, `prices`, `mcp_servers`, `models`)
+    /// entry by entry: each entry that parses goes through `put`; one that
+    /// doesn't is kept raw in `kept[section]` and written back as it was
+    /// (see `merged_section`), so a typo can neither take its siblings with it
+    /// nor be lost on the next save. A section that isn't an object at all is
+    /// kept raw whole. Only `mcp_servers` and `models` say so on stderr, as
+    /// they always have: the loader also runs on every save, under the TUI.
+    fn absorb_section<T>(
+        &mut self,
+        v: &serde_json::Value,
+        section: &str,
+        parse: impl Fn(&serde_json::Value) -> Option<T>,
+        put: impl Fn(&mut Config, String, T),
+    ) {
+        let Some(m) = v.get(section) else { return };
+        let warn = matches!(section, "mcp_servers" | "models");
+        let Some(obj) = m.as_object() else {
+            if warn {
+                eprintln!("config: {section} is not an object and was ignored");
+            }
+            self.kept.insert(section.to_string(), m.clone());
+            return;
+        };
+        let mut bad = serde_json::Map::new();
+        for (k, val) in obj {
+            match parse(val) {
+                Some(t) => put(self, k.clone(), t),
+                None => {
+                    if warn {
+                        eprintln!("config: {section}.{k} is malformed and was skipped");
+                    }
+                    bad.insert(k.clone(), val.clone());
+                }
+            }
+        }
+        if !bad.is_empty() {
+            self.kept.insert(section.to_string(), serde_json::Value::Object(bad));
+        }
+    }
+
+    /// Forget a malformed entry kept from the file (its provider was removed
+    /// or signed out, so the raw copy must not come back on the next save).
+    pub(super) fn forget_kept(&mut self, section: &str, key: &str) {
+        if let Some(serde_json::Value::Object(bad)) = self.kept.get_mut(section) {
+            bad.remove(key);
+            if bad.is_empty() {
+                self.kept.remove(section);
+            }
+        }
+    }
+
+    /// One keyed section as written: the malformed entries kept from the file,
+    /// with every typed entry on top (a typed entry replaces a malformed one
+    /// of the same name — a fresh sign-in over a broken token). `None` when
+    /// there's nothing to write.
+    fn merged_section(&self, section: &str, typed: serde_json::Value) -> Option<serde_json::Value> {
+        let typed = match typed {
+            serde_json::Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        match self.kept.get(section) {
+            Some(serde_json::Value::Object(bad)) => {
+                let mut out = bad.clone();
+                out.extend(typed);
+                Some(serde_json::Value::Object(out))
+            }
+            // Not an object in the file: keep it until there's something real to write.
+            Some(raw) if typed.is_empty() => Some(raw.clone()),
+            _ => (!typed.is_empty()).then_some(serde_json::Value::Object(typed)),
         }
     }
 
@@ -279,7 +324,6 @@ impl Config {
         }
         // Resolve the effective key from the per-provider map.
         cfg.resolve_key();
-        cfg.sync_auth_mode();
         cfg
     }
 
@@ -296,14 +340,27 @@ impl Config {
                 }
             }
         }
-        // When the user hasn't pinned a window, derive it from the model so the
-        // ctx bar and compaction limit match the model's real capacity rather
-        // than a stale 128k default. The worker refines this from the provider's
-        // /models metadata (for providers that advertise it) once it's running.
-        if !cfg.context_window_explicit {
-            cfg.context_window = known_context_window(&cfg.model);
-        }
         cfg
+    }
+
+    /// Read-modify-write config.json under its cross-process lock: re-read
+    /// the file, apply `f`, save. Without the lock two instances saving at
+    /// once each loaded, changed one field and wrote, so the slower write
+    /// silently dropped the other's change. Returns what `f` returned; an
+    /// error means nothing was saved (callers say so, never swallow it).
+    pub fn update_disk<T>(f: impl FnOnce(&mut Config) -> T) -> Result<T> {
+        // Tests never touch the real config dir (no lockfile there either).
+        if cfg!(test) {
+            return Ok(f(&mut Config::default()));
+        }
+        // The lockfile lives beside config.json, so the dir must exist first.
+        create_private_dir(&config_dir()).context("create config dir")?;
+        with_lock(&config_path(), CONFIG_LOCK_WAIT, || {
+            let mut disk = Config::load_disk();
+            let out = f(&mut disk);
+            disk.save().map(|()| out)
+        })
+        .context("config.json is held by another haikucode")?
     }
 
     /// Persist to disk with 0600 perms. An env-injected key is never written.
@@ -314,7 +371,7 @@ impl Config {
             return Ok(());
         }
         let dir = config_dir();
-        std::fs::create_dir_all(&dir).context("create config dir")?;
+        create_private_dir(&dir).context("create config dir")?;
         let json = self.to_disk_json();
         let path = config_path();
         atomic_write(&path, serde_json::to_string_pretty(&json)?.as_bytes())
@@ -329,6 +386,7 @@ impl Config {
     /// preserve-what-the-user-set rules are testable without touching disk.
     pub(super) fn to_disk_json(&self) -> serde_json::Value {
         let mut on_disk = self.clone();
+        on_disk.drop_built_in_price_copies();
         // Update the per-provider map with the current effective key (unless env-sourced).
         if !self.key_from_env && !self.api_key.is_empty() {
             on_disk.api_keys.insert(self.provider.clone(), self.api_key.clone());
@@ -350,13 +408,13 @@ impl Config {
             }
         }
         // Subscription-login tokens, when any provider has been logged in.
-        if !on_disk.oauth.is_empty() {
-            json["oauth"] = serde_json::to_value(&on_disk.oauth).unwrap_or_default();
+        if let Some(m) = on_disk.merged_section("oauth", serde_json::to_value(&on_disk.oauth).unwrap_or_default()) {
+            json["oauth"] = m;
         }
         // Preserve user customizations across model/theme rewrites; only
         // non-default values are written, keeping the common file minimal.
-        if !on_disk.mcp_servers.is_empty() {
-            json["mcp_servers"] = serde_json::to_value(&on_disk.mcp_servers).unwrap_or_default();
+        if let Some(m) = on_disk.merged_section("mcp_servers", serde_json::to_value(&on_disk.mcp_servers).unwrap_or_default()) {
+            json["mcp_servers"] = m;
         }
         if !on_disk.update_check {
             json["update_check"] = serde_json::json!(false);
@@ -370,52 +428,45 @@ impl Config {
         if !on_disk.auto_commit {
             json["auto_commit"] = serde_json::json!(false);
         }
-        // Only persist a window the user pinned; an auto-derived value stays out
-        // of the file so it keeps tracking the model on later launches.
-        if on_disk.context_window_explicit {
-            json["context_window"] = serde_json::json!(on_disk.context_window);
+        // Only a window the user pinned is ever in the file; an auto one keeps
+        // tracking the model on later launches.
+        if let Some(n) = on_disk.context_window {
+            json["context_window"] = serde_json::json!(n.get());
         }
         let models: BTreeMap<&String, &ModelSettings> = on_disk.models.iter().filter(|(_, m)| !m.is_empty()).collect();
-        if !models.is_empty() {
-            json["models"] = serde_json::to_value(&models).unwrap_or_default();
+        if let Some(m) = on_disk.merged_section("models", serde_json::to_value(&models).unwrap_or_default()) {
+            json["models"] = m;
         }
         // The legacy top-level price fields, for older haikucode versions that
-        // read only these: derived from the active provider's list (not a
-        // model override, which lives in `models` and would otherwise be
-        // folded into the provider's list on the next load). Skip them when
-        // the provider has no list (a custom server with a hidden cost) so a
-        // reload doesn't mistake the zeros for a user price list.
-        if let Some(p) = on_disk.price_list() {
-            if p.price_in != default_price_in() {
-                json["price_in"] = serde_json::json!(p.price_in);
-            }
-            if p.price_out != default_price_out() {
-                json["price_out"] = serde_json::json!(p.price_out);
-            }
-            if p.price_currency.to_ascii_uppercase() != default_price_currency() {
-                json["price_currency"] = serde_json::json!(p.price_currency);
-            }
+        // read only these: the active provider's user-set list, never the
+        // built-in table (written back, a reload would take the table's
+        // prices for a user list and freeze them) and never a model override
+        // (which lives in `models`).
+        if let Some(p) = on_disk.prices.get(&on_disk.provider) {
+            json["price_in"] = serde_json::json!(p.price_in);
+            json["price_out"] = serde_json::json!(p.price_out);
+            json["price_currency"] = serde_json::json!(p.price_currency);
             if let Some(c) = p.price_cached_in {
                 json["price_cached_in"] = serde_json::json!(c);
             }
         }
-        if !on_disk.prices.is_empty() {
-            json["prices"] = serde_json::to_value(&on_disk.prices).unwrap_or_default();
+        if let Some(m) = on_disk.merged_section("prices", serde_json::to_value(&on_disk.prices).unwrap_or_default()) {
+            json["prices"] = m;
         }
-        if on_disk.permission != default_permission() {
-            json["permission"] = serde_json::json!(on_disk.permission);
+        if on_disk.permission != PermMode::default() {
+            json["permission"] = serde_json::json!(on_disk.permission.as_str());
         }
         if !on_disk.auth_modes.is_empty() {
             json["auth_modes"] = serde_json::to_value(&on_disk.auth_modes).unwrap_or_default();
         }
-        if on_disk.max_tool_calls != default_max_tool_calls() {
-            json["max_tool_calls"] = serde_json::json!(on_disk.max_tool_calls);
+        if let Some(n) = on_disk.max_tool_calls {
+            json["max_tool_calls"] = serde_json::json!(n.get());
         }
         if let Some(t) = on_disk.temperature {
             json["temperature"] = serde_json::json!(t);
         }
-        if on_disk.reasoning != default_reasoning() {
-            json["reasoning"] = serde_json::json!(on_disk.reasoning);
+        if on_disk.reasoning != Reasoning::default() {
+            json["reasoning"] = serde_json::json!(on_disk.reasoning.as_str());
         }
         if !on_disk.apis.is_empty() {
             json["apis"] = serde_json::to_value(&on_disk.apis).unwrap_or_default();
@@ -426,32 +477,20 @@ impl Config {
         if !on_disk.presets.is_empty() {
             json["presets"] = serde_json::to_value(&on_disk.presets).unwrap_or_default();
         }
+        // Unmodeled keys never collide with a typed one (see MODELED_KEYS),
+        // but a typed value must win if they ever did.
         for (k, v) in &on_disk.extra {
-            json[k.as_str()] = v.clone();
+            if json.get(k).is_none() {
+                json[k.as_str()] = v.clone();
+            }
         }
         json
     }
 
-    /// Persist only the show-thinking toggle, preserving the rest of the file.
-    pub fn persist_show_thinking(on: bool) {
-        let mut disk = Config::load_disk();
-        disk.show_thinking = on;
-        let _ = disk.save();
-    }
-
-    /// Persist only the status-row segments (empty = default), preserving the
-    /// rest of the file.
-    pub fn persist_statusline(segments: &[String]) {
-        let mut disk = Config::load_disk();
-        disk.statusline = segments.to_vec();
-        let _ = disk.save();
-    }
-
-    /// Persist only the theme name, preserving the rest of the file.
-    pub fn persist_theme(theme: &str) {
-        let mut disk = Config::load_disk();
-        disk.theme = theme.to_string();
-        let _ = disk.save();
+    /// Forget every `prices` entry that equals its provider's built-in list:
+    /// the table applies anyway, and a stored copy would pin today's prices.
+    pub(super) fn drop_built_in_price_copies(&mut self) {
+        self.prices.retain(|p, list| built_in_prices(p).as_ref() != Some(list));
     }
 }
 

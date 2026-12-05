@@ -126,8 +126,11 @@ fn editing_server_addresses_never_reuses_a_saved_key_by_default() {
             app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &h);
         }
         assert_eq!(app.settings.api_keys.get("local").map(String::as_str).unwrap_or(""), expected);
-        assert!(rx.try_iter().any(|cmd| matches!(cmd,
-            WorkerCmd::Patch(ConfigPatch::ProviderKey { key, .. }) if key == expected)));
+        assert!(rx.try_iter().any(|cmd| match cmd {
+            WorkerCmd::Patch(ConfigPatch::ProviderKey { key, .. }) => key == expected,
+            WorkerCmd::Patch(ConfigPatch::ClearKey(p)) => p == "local" && expected.is_empty(),
+            _ => false,
+        }));
     }
 }
 
@@ -135,7 +138,7 @@ fn editing_server_addresses_never_reuses_a_saved_key_by_default() {
 fn wizard_supports_in_place_unicode_edits_and_paste() {
     let mut app = App::new(test_ui_config(), Vec::new());
     let (h, _rx) = test_handles();
-    app.wizard = Some(ProviderDraft { adding: true, base_url: "ab語cd".into(), ..Default::default() });
+    app.wizard = Some(ProviderDraft { kind: crate::ui::types::DraftKind::NewCustom, base_url: "ab語cd".into(), ..Default::default() });
     app.ask(ProviderStep::BaseUrl);
     app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), &h);
     app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &h);
@@ -176,7 +179,7 @@ fn custom_servers_without_keys_switch_without_an_unnecessary_key_prompt() {
 #[test]
 fn wizard_hints_and_the_cursor_remain_visible_in_narrow_terminals() {
     let mut app = App::new(test_ui_config(), Vec::new());
-    app.wizard = Some(ProviderDraft { adding: true, base_url: format!("https://gateway.example/{}/v1", "long-path/".repeat(8)), ..Default::default() });
+    app.wizard = Some(ProviderDraft { kind: crate::ui::types::DraftKind::NewCustom, base_url: format!("https://gateway.example/{}/v1", "long-path/".repeat(8)), ..Default::default() });
     app.ask(ProviderStep::BaseUrl);
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(46, 20)).unwrap();
     let screen = draw(&mut app, &mut term);
@@ -203,14 +206,14 @@ fn clearing_a_saved_key_and_editing_the_active_server_updates_live_settings() {
     pick_row(&mut app, &h, "No key");
     assert_eq!(app.settings.provider, "local");
     assert_eq!(app.settings.api_key, "");
-    assert!(app.settings.api_keys.get("local").is_none_or(|k| k.is_empty()));
+    assert!(!app.settings.api_keys.contains_key("local"), "the entry goes, not an empty key");
     app.handle_event(UiEvent::ModelList(vec!["old-model".into(), "new-model".into()]), &h);
     pick_row(&mut app, &h, "new-model");
-    app.handle_event(UiEvent::ModelChanged("new-model".into()), &h); // the worker's ack
+    // Applied here at once, the same patch the worker applies.
     assert_eq!(app.settings.model, "new-model");
-    assert_eq!(app.model_info, "new-model");
+    assert_eq!(app.settings.custom_provider("local").map(|c| c.model.as_str()), Some("new-model"));
     let sent = sent_kinds(&rx);
-    assert!(sent.contains(&"key local ".to_string()), "{sent:?}");
+    assert!(sent.contains(&"clearkey local".to_string()), "{sent:?}");
     assert!(sent.contains(&"model new-model".to_string()), "{sent:?}");
 }
 
@@ -263,7 +266,7 @@ fn provider_wizard_adds_a_provider_step_by_step() {
         sent_kinds(&rx),
         ["add box https://llm.example/v1 []", "key box secret", "auth box api", "switch box", "models"]
     );
-    assert!(app.wizard.as_ref().is_some_and(|d| d.waiting_models));
+    assert!(app.wizard.as_ref().is_some_and(|d| d.phase == crate::ui::types::DraftPhase::WaitingModels));
 
     // The model step: the server's list, and a name it doesn't list
     // is taken as typed.

@@ -95,7 +95,7 @@ fn effort_command_sets_reasoning() {
     app.run_command("effort High", &h);
     assert_eq!(app.settings.reasoning, "high");
     let sent: Vec<WorkerCmd> = cmd_rx.try_iter().collect();
-    assert!(sent.iter().any(|c| matches!(c, WorkerCmd::Patch(ConfigPatch::Reasoning(r)) if r == "high")));
+    assert!(sent.iter().any(|c| matches!(c, WorkerCmd::Patch(ConfigPatch::Reasoning(r)) if *r == "high")));
     app.run_command("effort sideways", &h);
     assert_eq!(app.settings.reasoning, "high", "unchanged by a bad value");
     assert!(cmd_rx.try_iter().next().is_none());
@@ -145,8 +145,8 @@ fn yolo_command_toggles_and_records_the_mode() {
     assert_eq!((app.perm(), app.settings.permission.as_str()), (crate::agent::PERM_AUTO, "yolo"));
     app.run_command("auto", &h);
     assert_eq!((app.perm(), app.settings.permission.as_str()), (crate::agent::PERM_ASK, "ask"));
-    app.cycle_perm();
-    assert_eq!(app.settings.permission, "yolo", "Shift+Tab is recorded too");
+    app.cycle_perm(&h);
+    assert_eq!(app.settings.permission, crate::config::PermMode::Yolo, "Shift+Tab is recorded too");
 }
 
 #[test]
@@ -157,20 +157,20 @@ fn statusline_command_sets_resets_and_rejects_unknown_segments() {
     let (h, _rx) = test_handles();
     app.cwd_label = "~/proj".into();
     app.run_command("statusline cwd version model", &h);
-    assert_eq!(app.statusline, ["cwd", "version", "model"]);
+    assert_eq!(app.statusline(), ["cwd", "version", "model"]);
     assert_eq!(app.settings.statusline, ["cwd", "version", "model"]);
     let mut term = Terminal::new(TestBackend::new(100, 16)).unwrap();
     let screen = draw(&mut app, &mut term);
     let row = screen.lines().find(|l| l.contains("~/proj") && l.contains("v0.")).unwrap_or("");
-    let (c, v, m) = (row.find("~/proj"), row.find(&format!("v{}", env!("CARGO_PKG_VERSION"))), row.find(&app.model_info));
+    let (c, v, m) = (row.find("~/proj"), row.find(&format!("v{}", env!("CARGO_PKG_VERSION"))), row.find(&app.settings.model));
     assert!(c < v && v < m && m.is_some(), "segments drawn in order:\n{screen}");
     assert!(!row.contains("ctx"), "ctx was left out:\n{screen}");
 
     app.run_command("statusline model gti", &h);
-    assert_eq!(app.statusline, ["cwd", "version", "model"], "a typo changes nothing");
+    assert_eq!(app.statusline(), ["cwd", "version", "model"], "a typo changes nothing");
 
     app.run_command("statusline reset", &h);
-    assert_eq!(app.statusline, crate::ui::statusline::DEFAULT);
+    assert_eq!(app.statusline(), crate::ui::statusline::DEFAULT);
     assert!(app.settings.statusline.is_empty(), "the default isn't written out");
 }
 
@@ -182,7 +182,7 @@ fn the_statusline_picker_toggles_reorders_previews_and_cancels() {
     assert!(matches!(app.mode, Mode::StatuslineSelect { .. }));
     // Row 0 is model: hide it, and the row previews without it.
     app.on_key(key(KeyCode::Char(' ')), &h);
-    assert!(!app.statusline.contains(&"model".to_string()));
+    assert!(!app.statusline().contains(&"model".to_string()));
     // Move to ctx (row 4) and lift it to the top.
     for _ in 0..4 {
         app.on_key(key(KeyCode::Down), &h);
@@ -190,9 +190,9 @@ fn the_statusline_picker_toggles_reorders_previews_and_cancels() {
     for _ in 0..4 {
         app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), &h);
     }
-    assert_eq!(app.statusline[0], "ctx");
+    assert_eq!(app.statusline()[0], "ctx");
     app.do_esc(&h);
-    assert_eq!(app.statusline, crate::ui::statusline::DEFAULT, "Esc puts it back");
+    assert_eq!(app.statusline(), crate::ui::statusline::DEFAULT, "Esc puts it back");
     assert!(matches!(app.mode, Mode::Idle));
 
     // Again, and keep it this time.
@@ -203,8 +203,8 @@ fn the_statusline_picker_toggles_reorders_previews_and_cancels() {
     app.on_key(key(KeyCode::Char(' ')), &h); // row 7 is cwd (hidden by default)
     app.on_key(key(KeyCode::Enter), &h);
     assert!(matches!(app.mode, Mode::Idle));
-    assert_eq!(app.statusline.last().map(String::as_str), Some("cwd"));
-    assert_eq!(app.settings.statusline, app.statusline);
+    assert_eq!(app.statusline().last().map(String::as_str), Some("cwd"));
+    assert_eq!(app.settings.statusline, app.statusline());
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn the_last_shown_statusline_item_cannot_be_hidden() {
     app.run_command("statusline git", &h);
     app.run_command("statusline", &h);
     app.on_key(key(KeyCode::Char(' ')), &h);
-    assert_eq!(app.statusline, ["git"]);
+    assert_eq!(app.statusline(), ["git"]);
 }
 
 /// A balance in another currency is shown as-is (tagged on the status
@@ -278,6 +278,20 @@ fn the_config_panel_can_switch_the_price_currency() {
     set_prices(&mut app, "XYZ", 0.14, 0.28);
     app.activate_setting(row, 1, &h2);
     assert_eq!(app.settings.price_currency(), "USD");
+}
+
+/// A custom server without a price list has a hidden cost; cycling the
+/// currency used to create a 0/0 list there, so the cost read 0.00.
+#[test]
+fn the_currency_row_does_nothing_without_a_price_list() {
+    let mut app = App::new(test_ui_config(), Vec::new());
+    let (h, cmd_rx) = test_handles();
+    app.settings.provider = "box".into();
+    let row = crate::ui::types::SETTING_ROWS.iter().position(|&r| r == 11).unwrap();
+    assert!(app.setting_value(11).contains("no price list"), "{}", app.setting_value(11));
+    app.activate_setting(row, 1, &h);
+    assert!(app.settings.effective_price_list().is_none(), "still hidden");
+    assert!(cmd_rx.try_recv().is_err(), "nothing sent to the worker");
 }
 
 /// The cost counter follows the provider for new spend only: tokens spent
@@ -352,7 +366,7 @@ fn a_model_switch_reprices_only_new_spend() {
     );
     app.add_spent(crate::money::Spent { prompt: 1_000_000, ..Default::default() });
     assert!((app.session_cost().unwrap() - 1.0).abs() < 1e-9);
-    app.handle_event(UiEvent::ModelChanged("pricey".into()), &h);
+    app.patch(ConfigPatch::Model("pricey".into()), &h);
     assert!((app.session_cost().unwrap() - 1.0).abs() < 1e-9, "old spend keeps its price");
     app.add_spent(crate::money::Spent { prompt: 1_000_000, ..Default::default() });
     assert!((app.session_cost().unwrap() - 11.0).abs() < 1e-9, "new spend is at the model's price");
@@ -493,7 +507,7 @@ fn model_picker_moves_with_arrows_and_enters_the_highlighted_model() {
     assert!(matches!(app.mode, Mode::Idle), "Enter closes the picker");
     assert!(app.picker.is_none());
     assert!(
-        matches!(cmd_rx.try_recv(), Ok(WorkerCmd::SetModel(m)) if m == "m1"),
+        matches!(cmd_rx.try_recv(), Ok(WorkerCmd::Patch(ConfigPatch::Model(m))) if m == "m1"),
         "Enter selects the highlighted model"
     );
 }
@@ -536,4 +550,72 @@ fn picker_shows_what_was_typed() {
     let screen = draw(&mut app, &mut term);
     assert!(screen.contains("filter: kim"), "{screen}");
     assert!(!screen.contains("gpt-4o"), "{screen}");
+}
+
+/// A typo in the max-tool-calls row used to parse as 0, which silently meant
+/// "auto"; it's refused now and the limit kept, like the context-window row.
+#[test]
+fn the_max_tool_calls_row_refuses_a_typo() {
+    use crate::ui::settings::max_tool_calls_setting;
+    use std::num::NonZeroU32;
+    assert_eq!(max_tool_calls_setting("auto"), Some(None));
+    assert_eq!(max_tool_calls_setting(" 0 "), Some(None));
+    assert_eq!(max_tool_calls_setting("1_000"), Some(NonZeroU32::new(1000)));
+    assert_eq!(max_tool_calls_setting("40x"), None);
+    assert_eq!(max_tool_calls_setting("-3"), None);
+    let mut app = App::new(test_ui_config(), Vec::new());
+    let (h, rx) = test_handles();
+    app.commit_setting(10, "25".into(), &h);
+    assert_eq!(app.settings.max_steps(), 25);
+    app.commit_setting(10, "2O".into(), &h);
+    assert_eq!(app.settings.max_steps(), 25, "kept");
+    assert_eq!(rx.try_iter().count(), 1, "only the valid entry reached the worker");
+}
+
+/// The context-window row: a number pins it, auto (or 0) unpins it, a typo
+/// is refused. The window shown comes from the worker's announcement only.
+#[test]
+fn the_context_window_row_pins_unpins_and_refuses() {
+    use crate::ui::settings::context_window_setting;
+    use std::num::NonZeroU32;
+    assert_eq!(context_window_setting("64,000"), Some(NonZeroU32::new(64_000)));
+    assert_eq!(context_window_setting("auto"), Some(None));
+    assert_eq!(context_window_setting("0"), Some(None));
+    assert_eq!(context_window_setting("64k"), None);
+    let mut app = App::new(test_ui_config(), Vec::new());
+    let (h, rx) = test_handles();
+    app.commit_setting(9, "8192".into(), &h);
+    assert_eq!(app.settings.pinned_context_window(), Some(8192));
+    assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Patch(ConfigPatch::ContextWindow(Some(n)))) if n.get() == 8192));
+    app.commit_setting(9, "lots".into(), &h);
+    assert_eq!(app.settings.pinned_context_window(), Some(8192), "kept");
+    assert!(rx.try_recv().is_err());
+}
+
+/// The /config rows used to edit the UI's settings copy by hand: the api-key
+/// row skipped `api_keys` and `key_from_env` (the row kept saying "from env"),
+/// the base-url row skipped remembering it on the active custom provider.
+/// They apply the same patch the worker applies now.
+#[test]
+fn config_rows_apply_the_same_patch_as_the_worker() {
+    let mut app = App::new(test_ui_config(), Vec::new());
+    let (h, rx) = test_handles();
+    app.settings.key_from_env = true;
+    app.commit_setting(3, "sk-new".into(), &h);
+    assert_eq!(app.settings.api_keys.get(&app.settings.provider).map(String::as_str), Some("sk-new"));
+    assert!(!app.settings.key_from_env, "a typed key overrides the env key");
+    let cp = crate::config::CustomProvider { name: "box".into(), base_url: "http://a:1/v1".into(), model: "m".into() };
+    app.settings.custom_providers.push(cp);
+    app.switch_provider("box".into(), "http://a:1/v1".into(), "m".into(), &h);
+    app.commit_setting(1, "http://b:2/v1/".into(), &h);
+    assert_eq!(app.settings.custom_provider("box").map(|c| c.base_url.as_str()), Some("http://b:2/v1"));
+    let mut worker = crate::config::Config { key_from_env: true, ..Default::default() };
+    worker.custom_providers.push(crate::config::CustomProvider { name: "box".into(), base_url: "http://a:1/v1".into(), model: "m".into() });
+    for cmd in rx.try_iter() {
+        if let WorkerCmd::Patch(p) = cmd {
+            worker.apply_patch(&p);
+        }
+    }
+    let fields = |c: &crate::config::Config| (c.api_keys.clone(), c.key_from_env, c.provider.clone(), c.base_url.clone(), c.custom_providers.clone());
+    assert_eq!(fields(&worker), fields(&app.settings), "the worker ends up with the same config");
 }
