@@ -489,9 +489,12 @@ impl App {
                 format!("{} provider {}: {}", if updated { "updated" } else { "added" }, d.name, d.base_url),
             );
         }
-        if !d.api_key.is_empty() || d.clear_key {
+        if d.clear_key {
+            self.patch(ConfigPatch::ClearKey(d.name.clone()), h);
+            self.push(Kind::Notice, format!("key removed for {}", d.name));
+        } else if !d.api_key.is_empty() {
             self.patch(ConfigPatch::ProviderKey { provider: d.name.clone(), key: d.api_key.clone() }, h);
-            self.push(Kind::Notice, format!("key {} for {}", if d.clear_key { "removed" } else { "saved" }, d.name));
+            self.push(Kind::Notice, format!("key saved for {}", d.name));
         }
         // The method belongs to the provider: set it before switching, so
         // the switch already speaks the right way.
@@ -665,7 +668,7 @@ impl App {
                 let changed_address = self.settings.custom_provider(name).is_some_and(|c| c.base_url != cp.base_url);
                 self.patch(ConfigPatch::AddProvider(cp), h);
                 if changed_address {
-                    self.patch(ConfigPatch::ProviderKey { provider: p.clone(), key: String::new() }, h);
+                    self.patch(ConfigPatch::ClearKey(p.clone()), h);
                     self.push(Kind::Notice, "address changed · saved key cleared; /provider edit to enter a key".to_string());
                 }
                 self.push(

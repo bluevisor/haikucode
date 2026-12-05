@@ -301,3 +301,15 @@ fn unmodeled_keys_are_carried_through_and_modeled_ones_are_not() {
         assert!(super::disk::MODELED_KEYS.contains(&k.as_str()), "{k} is written but not in MODELED_KEYS");
     }
 }
+
+/// Clearing a key removes the entry; the old empty-string "removal" was
+/// written to disk as `"box": ""`.
+#[test]
+fn clearing_a_key_removes_the_entry_from_the_file() {
+    let mut c = Config::default();
+    c.apply_patch(&ConfigPatch::ProviderKey { provider: "box".into(), key: "k".into() });
+    c.apply_patch(&ConfigPatch::ClearKey("box".into()));
+    assert!(!c.api_keys.contains_key("box"));
+    let out = c.to_disk_json();
+    assert!(out.get("api_keys").and_then(|m| m.get("box")).is_none(), "{out}");
+}

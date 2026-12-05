@@ -126,8 +126,11 @@ fn editing_server_addresses_never_reuses_a_saved_key_by_default() {
             app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &h);
         }
         assert_eq!(app.settings.api_keys.get("local").map(String::as_str).unwrap_or(""), expected);
-        assert!(rx.try_iter().any(|cmd| matches!(cmd,
-            WorkerCmd::Patch(ConfigPatch::ProviderKey { key, .. }) if key == expected)));
+        assert!(rx.try_iter().any(|cmd| match cmd {
+            WorkerCmd::Patch(ConfigPatch::ProviderKey { key, .. }) => key == expected,
+            WorkerCmd::Patch(ConfigPatch::ClearKey(p)) => p == "local" && expected.is_empty(),
+            _ => false,
+        }));
     }
 }
 
@@ -203,14 +206,14 @@ fn clearing_a_saved_key_and_editing_the_active_server_updates_live_settings() {
     pick_row(&mut app, &h, "No key");
     assert_eq!(app.settings.provider, "local");
     assert_eq!(app.settings.api_key, "");
-    assert!(app.settings.api_keys.get("local").is_none_or(|k| k.is_empty()));
+    assert!(!app.settings.api_keys.contains_key("local"), "the entry goes, not an empty key");
     app.handle_event(UiEvent::ModelList(vec!["old-model".into(), "new-model".into()]), &h);
     pick_row(&mut app, &h, "new-model");
     app.handle_event(UiEvent::ModelChanged("new-model".into()), &h); // the worker's ack
     assert_eq!(app.settings.model, "new-model");
     assert_eq!(app.model_info, "new-model");
     let sent = sent_kinds(&rx);
-    assert!(sent.contains(&"key local ".to_string()), "{sent:?}");
+    assert!(sent.contains(&"clearkey local".to_string()), "{sent:?}");
     assert!(sent.contains(&"model new-model".to_string()), "{sent:?}");
 }
 

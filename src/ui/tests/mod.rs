@@ -26,6 +26,7 @@ fn sent_kinds(rx: &std::sync::mpsc::Receiver<WorkerCmd>) -> Vec<String> {
             WorkerCmd::Patch(ConfigPatch::AddProvider(c)) => format!("add {} {} [{}]", c.name, c.base_url, c.model),
             WorkerCmd::Patch(ConfigPatch::Provider { provider, .. }) => format!("switch {provider}"),
             WorkerCmd::Patch(ConfigPatch::ProviderKey { provider, key }) => format!("key {provider} {key}"),
+            WorkerCmd::Patch(ConfigPatch::ClearKey(p)) => format!("clearkey {p}"),
             WorkerCmd::Patch(ConfigPatch::ProviderAuth { provider, mode }) => format!("auth {provider} {mode}"),
             WorkerCmd::Patch(ConfigPatch::SignOut(p)) => format!("signout {p}"),
             WorkerCmd::Login(p) => format!("login {p}"),

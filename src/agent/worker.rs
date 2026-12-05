@@ -323,6 +323,7 @@ pub fn spawn(
                             | ConfigPatch::BaseUrl(_)
                             | ConfigPatch::ApiKey(_)
                             | ConfigPatch::ProviderKey { .. }
+                            | ConfigPatch::ClearKey(_)
                             | ConfigPatch::ProviderAuth { .. }
                             | ConfigPatch::SignOut(_)
                     ) {

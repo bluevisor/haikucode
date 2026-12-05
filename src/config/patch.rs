@@ -14,6 +14,9 @@ pub enum ConfigPatch {
     /// Save the API key for one provider, active or not (the `/provider`
     /// wizard stores it before switching, so the switch finds it).
     ProviderKey { provider: String, key: String },
+    /// Forget one provider's saved API key (a keyless server, or a custom
+    /// server whose address changed): the entry goes, not an empty string.
+    ClearKey(String),
     BaseUrl(String),
     ApiKey(String),
     /// `/effort` or the /config row: one of `REASONING_LEVELS`.
@@ -56,6 +59,13 @@ impl Config {
                 if &self.provider == provider {
                     self.api_key = key.clone();
                     self.key_from_env = false;
+                }
+            }
+            ConfigPatch::ClearKey(provider) => {
+                self.api_keys.remove(provider);
+                if &self.provider == provider {
+                    // An exported key may still apply.
+                    self.resolve_key();
                 }
             }
             ConfigPatch::RemoveProvider(name) => {
