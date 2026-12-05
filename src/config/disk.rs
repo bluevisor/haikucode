@@ -231,27 +231,28 @@ impl Config {
         cfg.adopt_active_custom();
         // Legacy: the single top-level price list belonged to the provider
         // active when it was written. Fold it into the per-provider map so
-        // switching providers and back keeps it.
-        let legacy = PriceList {
-            price_in: legacy_in.unwrap_or_else(default_price_in),
-            price_out: legacy_out.unwrap_or_else(default_price_out),
-            price_cached_in: legacy_cached,
-            price_currency: legacy_currency.unwrap_or_else(default_price_currency),
-        };
-        if !cfg.prices.contains_key(&cfg.provider)
-            && (legacy.price_in != default_price_in()
-                || legacy.price_out != default_price_out()
-                || legacy.price_currency != default_price_currency()
-                || legacy.price_cached_in.is_some())
-        {
-            let mut list = legacy;
-            // Legacy files predate the per-provider cache price: keep the
-            // built-in one (e.g. DeepSeek's 0.003 cache-hit price).
-            if list.price_cached_in.is_none() {
-                list.price_cached_in = built_in_prices(&cfg.provider).and_then(|b| b.price_cached_in);
-            }
+        // switching providers and back keeps it — but only when the file
+        // actually carries one of those keys: inventing a list from defaults
+        // would freeze today's built-in prices as if the user had set them.
+        let legacy_present = legacy_in.is_some() || legacy_out.is_some() || legacy_cached.is_some() || legacy_currency.is_some();
+        if legacy_present && !cfg.prices.contains_key(&cfg.provider) {
+            // A field the file lacks keeps what the provider would have
+            // anyway: its built-in value (e.g. DeepSeek's 0.003 cache-hit
+            // price, which legacy files predate), else the old global default.
+            let base = built_in_prices(&cfg.provider);
+            let list = PriceList {
+                price_in: legacy_in.or(base.as_ref().map(|b| b.price_in)).unwrap_or_else(default_price_in),
+                price_out: legacy_out.or(base.as_ref().map(|b| b.price_out)).unwrap_or_else(default_price_out),
+                price_cached_in: legacy_cached.or(base.as_ref().and_then(|b| b.price_cached_in)),
+                price_currency: legacy_currency.unwrap_or_else(default_price_currency),
+            };
             cfg.prices.insert(cfg.provider.clone(), list);
         }
+        // A stored list identical to the built-in one is not a user choice:
+        // older versions wrote the built-in prices back as legacy top-level
+        // fields, and the fold above then stored them as if user-set, so a
+        // later change to the built-in table never reached that provider.
+        cfg.drop_built_in_price_copies();
         for key in [
             "permissions",
             "hooks",
@@ -329,6 +330,7 @@ impl Config {
     /// preserve-what-the-user-set rules are testable without touching disk.
     pub(super) fn to_disk_json(&self) -> serde_json::Value {
         let mut on_disk = self.clone();
+        on_disk.drop_built_in_price_copies();
         // Update the per-provider map with the current effective key (unless env-sourced).
         if !self.key_from_env && !self.api_key.is_empty() {
             on_disk.api_keys.insert(self.provider.clone(), self.api_key.clone());
@@ -380,21 +382,14 @@ impl Config {
             json["models"] = serde_json::to_value(&models).unwrap_or_default();
         }
         // The legacy top-level price fields, for older haikucode versions that
-        // read only these: derived from the active provider's list (not a
-        // model override, which lives in `models` and would otherwise be
-        // folded into the provider's list on the next load). Skip them when
-        // the provider has no list (a custom server with a hidden cost) so a
-        // reload doesn't mistake the zeros for a user price list.
-        if let Some(p) = on_disk.price_list() {
-            if p.price_in != default_price_in() {
-                json["price_in"] = serde_json::json!(p.price_in);
-            }
-            if p.price_out != default_price_out() {
-                json["price_out"] = serde_json::json!(p.price_out);
-            }
-            if p.price_currency.to_ascii_uppercase() != default_price_currency() {
-                json["price_currency"] = serde_json::json!(p.price_currency);
-            }
+        // read only these: the active provider's user-set list, never the
+        // built-in table (written back, a reload would take the table's
+        // prices for a user list and freeze them) and never a model override
+        // (which lives in `models`).
+        if let Some(p) = on_disk.prices.get(&on_disk.provider) {
+            json["price_in"] = serde_json::json!(p.price_in);
+            json["price_out"] = serde_json::json!(p.price_out);
+            json["price_currency"] = serde_json::json!(p.price_currency);
             if let Some(c) = p.price_cached_in {
                 json["price_cached_in"] = serde_json::json!(c);
             }
@@ -430,6 +425,12 @@ impl Config {
             json[k.as_str()] = v.clone();
         }
         json
+    }
+
+    /// Forget every `prices` entry that equals its provider's built-in list:
+    /// the table applies anyway, and a stored copy would pin today's prices.
+    pub(super) fn drop_built_in_price_copies(&mut self) {
+        self.prices.retain(|p, list| built_in_prices(p).as_ref() != Some(list));
     }
 
     /// Persist only the show-thinking toggle, preserving the rest of the file.

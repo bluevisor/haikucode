@@ -151,6 +151,55 @@ fn a_legacy_top_level_price_list_folds_into_the_active_provider() {
     assert!((c.price_list().unwrap().price_in - 1.0).abs() < 1e-9);
 }
 
+/// Older versions wrote the built-in list back as legacy top-level fields
+/// (`price_cached_in` always, being set in the table), and the loader then
+/// folded them into `prices` as if the user had set them, freezing the
+/// table's prices for that provider. Nothing built-in is written now, and a
+/// stored copy of the built-in list is dropped on load.
+#[test]
+fn built_in_prices_are_never_frozen_into_the_file() {
+    let c = Config::default();
+    let json = c.to_disk_json();
+    for k in ["price_in", "price_out", "price_cached_in", "price_currency", "prices"] {
+        assert!(json.get(k).is_none(), "{k} written for a built-in list: {json}");
+    }
+    // A file the old writer produced: the legacy cache price, and the
+    // folded copy of the table in `prices`.
+    let old = serde_json::json!({
+        "provider": "anthropic",
+        "price_in": 15.0, "price_out": 75.0, "price_cached_in": 1.5,
+        "prices": {"deepseek": {"price_in": 0.15, "price_out": 0.6, "price_cached_in": 0.003, "price_currency": "USD"}}
+    });
+    let mut back = Config::default();
+    back.absorb_disk(&old);
+    assert!(back.prices.is_empty(), "copies of the table are not user lists: {:?}", back.prices);
+    assert_eq!(back.price_list(), built_in_prices("anthropic"));
+    // A real user list still survives, legacy fields and all.
+    let mut u = Config::default();
+    u.prices.insert("deepseek".into(), PriceList { price_in: 1.0, ..built_in_prices("deepseek").unwrap() });
+    let json = u.to_disk_json();
+    assert_eq!((json["price_in"].as_f64(), json["price_out"].as_f64()), (Some(1.0), Some(0.6)));
+    let mut back = Config::default();
+    back.absorb_disk(&json);
+    assert_eq!(back.prices, u.prices);
+}
+
+/// No legacy key in the file, no folded list: a custom server stays without
+/// a price (hidden cost) instead of getting the old global default.
+#[test]
+fn the_legacy_fold_needs_a_legacy_key() {
+    let v = serde_json::json!({"provider": "box", "base_url": "http://localhost:1/v1", "model": "m"});
+    let mut c = Config::default();
+    c.absorb_disk(&v);
+    assert!(c.prices.is_empty() && c.price_list().is_none());
+    // One legacy field is enough; the rest come from the old defaults.
+    let v = serde_json::json!({"provider": "box", "base_url": "http://localhost:1/v1", "model": "m", "price_currency": "eur"});
+    let mut c = Config::default();
+    c.absorb_disk(&v);
+    let p = c.price_list().unwrap();
+    assert_eq!((p.price_in, p.price_out, p.price_currency.as_str()), (0.15, 0.6, "EUR"));
+}
+
 /// A custom server without a price list stays hidden across save/reload:
 /// no legacy top-level price may be written that reloads as a user list.
 #[test]
@@ -281,11 +330,11 @@ fn per_model_temperature_and_prices_follow_the_model() {
     let p = c.effective_price_list().unwrap();
     assert_eq!((p.price_in, p.price_out), (1.0, 5.0));
     assert_eq!(p.price_cached_in, built_in_prices("anthropic").unwrap().price_cached_in, "unset fields come from the provider");
-    // the provider's own list is untouched, and that's what the file's
-    // legacy top-level fields carry
+    // the provider's own list is untouched; it's the built-in one, so the
+    // file carries no copy of it (legacy top-level fields included)
     assert_eq!(c.price_list().unwrap().price_in, 15.0);
     let json = c.to_disk_json();
-    assert_eq!(json["price_in"], 15.0, "{json}");
+    assert!(json.get("price_in").is_none() && json.get("prices").is_none(), "{json}");
     let mut back = Config::default();
     back.absorb_disk(&json);
     assert_eq!(back.price_list().unwrap().price_in, 15.0, "a model's price never leaks into the provider's list");
