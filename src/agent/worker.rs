@@ -309,7 +309,9 @@ pub fn spawn(
                 WorkerCmd::Patch(p) => {
                     // The UI has applied the same patch to its copy.
                     w.cfg.apply_patch(&p);
-                    Config::persist_patch(&p);
+                    if let Err(e) = Config::persist_patch(&p) {
+                        let _ = w.ui.send(UiEvent::Error(format!("couldn't save the setting: {e:#}")));
+                    }
                     let fx = p.effects();
                     if fx.rebuild_system_prompt && !w.messages.is_empty() {
                         w.messages[0] = Message::system(system_prompt(w.cfg.auto_commit));

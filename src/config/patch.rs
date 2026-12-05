@@ -209,10 +209,9 @@ impl Config {
         }
     }
 
-    /// Mirror one patch to disk, preserving every other field.
-    pub fn persist_patch(p: &ConfigPatch) {
-        let mut disk = Config::load_disk();
-        disk.apply_patch(p);
-        let _ = disk.save();
+    /// Mirror one patch to disk, preserving every other field (and every
+    /// other instance's change: see `update_disk`).
+    pub fn persist_patch(p: &ConfigPatch) -> Result<()> {
+        Config::update_disk(|disk| disk.apply_patch(p))
     }
 }

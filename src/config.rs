@@ -21,6 +21,7 @@ mod tests_disk;
 #[cfg(test)]
 mod tests_models;
 
+pub use credentials::TokenStep;
 pub use patch::ConfigPatch;
 pub use paths::{adopt_picoder, atomic_write, config_dir, config_dir_label, config_path, history_path, memory_path, sessions_dir, setting, settings_layers, with_lock};
 pub use providers::{
@@ -81,7 +82,7 @@ pub struct McpOAuthConfig {
 
 /// A subscription-login token set for one provider (see auth.rs). Persisted to
 /// config.json (0600) under `oauth`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthToken {
     pub access_token: String,
     #[serde(default)]

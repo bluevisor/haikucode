@@ -347,3 +347,16 @@ fn an_unknown_token_expiry_is_none_and_stays_readable() {
     assert!(t.needs_refresh(), "long expired");
     assert_eq!(serde_json::to_value(&t).unwrap()["expires_at"], 1);
 }
+
+/// A refresh under the lock starts from the disk copy: if another instance
+/// already refreshed, this one adopts its token instead of spending the
+/// (possibly rotated, so now retired) refresh token a second time.
+#[test]
+fn a_token_refreshed_by_another_instance_is_adopted_not_refreshed_again() {
+    let stale = OAuthToken { access_token: "old".into(), refresh_token: "r1".into(), expires_at: Some(1), ..Default::default() };
+    let fresh = OAuthToken { access_token: "new".into(), refresh_token: "r2".into(), expires_at: Some(now_unix() + 3600), ..Default::default() };
+    assert_eq!(TokenStep::decide(Some(&fresh), &stale), TokenStep::Adopt(fresh.clone()));
+    let disk_stale = OAuthToken { refresh_token: "r-disk".into(), ..stale.clone() };
+    assert_eq!(TokenStep::decide(Some(&disk_stale), &stale), TokenStep::RefreshFrom(disk_stale.clone()), "the disk's refresh token is the newest");
+    assert_eq!(TokenStep::decide(None, &stale), TokenStep::RefreshFrom(stale.clone()));
+}

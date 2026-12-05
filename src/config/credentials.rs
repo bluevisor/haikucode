@@ -2,14 +2,36 @@
 
 use super::*;
 
+/// What to do about a sign-in token that's near expiry, decided from the copy
+/// on disk (read under the config lock) and the one this instance holds.
+#[derive(Debug, PartialEq)]
+pub enum TokenStep {
+    /// Another instance already refreshed it: use the disk copy as is.
+    Adopt(OAuthToken),
+    /// Refresh, starting from this token. The disk copy wins when there is
+    /// one: a provider that rotates refresh tokens has retired ours if
+    /// another instance refreshed with it.
+    RefreshFrom(OAuthToken),
+}
+
+impl TokenStep {
+    pub fn decide(disk: Option<&OAuthToken>, live: &OAuthToken) -> TokenStep {
+        match disk {
+            Some(t) if !t.needs_refresh() => TokenStep::Adopt(t.clone()),
+            Some(t) => TokenStep::RefreshFrom(t.clone()),
+            None => TokenStep::RefreshFrom(live.clone()),
+        }
+    }
+}
+
 impl Config {
     /// Persist one provider's subscription-login token, preserving the rest of
     /// the file. Goes through the lenient loader so a malformed field elsewhere
     /// can't wipe other saved state.
-    pub fn persist_oauth(provider: &str, token: &OAuthToken) {
-        let mut disk = Config::load_disk();
-        disk.oauth.insert(provider.to_string(), token.clone());
-        let _ = disk.save();
+    pub fn persist_oauth(provider: &str, token: &OAuthToken) -> Result<()> {
+        Config::update_disk(|disk| {
+            disk.oauth.insert(provider.to_string(), token.clone());
+        })
     }
 
     /// The active provider's subscription token, if logged in. Consumed by the

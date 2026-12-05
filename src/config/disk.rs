@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// How long a save waits for another instance's write (or sign-in refresh,
+/// which holds the lock across one HTTP round trip) before giving up.
+const CONFIG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Every top-level config.json key `absorb_disk` reads into a typed field —
 /// including legacy keys it folds into newer ones and doesn't write back
 /// (`model_context_windows`, `thinking`, `api`, the old global `auth_mode`).
@@ -337,6 +341,26 @@ impl Config {
             }
         }
         cfg
+    }
+
+    /// Read-modify-write config.json under its cross-process lock: re-read
+    /// the file, apply `f`, save. Without the lock two instances saving at
+    /// once each loaded, changed one field and wrote, so the slower write
+    /// silently dropped the other's change. Returns what `f` returned; an
+    /// error means nothing was saved (callers say so, never swallow it).
+    pub fn update_disk<T>(f: impl FnOnce(&mut Config) -> T) -> Result<T> {
+        // Tests never touch the real config dir (no lockfile there either).
+        if cfg!(test) {
+            return Ok(f(&mut Config::default()));
+        }
+        // The lockfile lives beside config.json, so the dir must exist first.
+        create_private_dir(&config_dir()).context("create config dir")?;
+        with_lock(&config_path(), CONFIG_LOCK_WAIT, || {
+            let mut disk = Config::load_disk();
+            let out = f(&mut disk);
+            disk.save().map(|()| out)
+        })
+        .context("config.json is held by another haikucode")?
     }
 
     /// Persist to disk with 0600 perms. An env-injected key is never written.
