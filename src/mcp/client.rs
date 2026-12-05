@@ -211,8 +211,9 @@ impl Mcp {
     /// A request to server `name`, with the recovery each failure allows: an
     /// expired OAuth token is refreshed, a crashed stdio server is restarted
     /// once (only when the transport itself failed — a tool's own error must
-    /// not re-run a side-effecting call), and a rejected token marks the
-    /// server as needing sign-in.
+    /// not re-run a side-effecting call), a wedged stdio server (timed out)
+    /// is killed and restarted without re-running the call, and a rejected
+    /// token marks the server as needing sign-in.
     fn request_on(&mut self, name: &str, method: &str, params: Value, timeout: Duration, cancel: Option<&AtomicBool>) -> Result<Value, Fail> {
         let i = self
             .slots
@@ -238,6 +239,18 @@ impl Mcp {
                 }
                 let s = self.slots[i].server.as_mut().ok_or(Fail::Transport("not running".into()))?;
                 s.request(method, params, timeout, cancel)
+            }
+            // A stdio server that misses the deadline is wedged, or at best
+            // still busy: its late reply would sit in the pipe and every
+            // later call would wait out its own timeout behind it. Replace
+            // it, but don't re-send — the call may have had side effects.
+            Err(Fail::Timeout(e)) if !http => {
+                self.open(i);
+                self.rebuild();
+                Err(Fail::Timeout(match &self.slots[i].state {
+                    State::Running => format!("{e}; restarted the server"),
+                    _ => format!("{e}; the server couldn't be restarted: {}", self.status[i].detail),
+                }))
             }
             Err(Fail::Auth(_)) if http => {
                 let url = expanded(&self.slots[i].cfg).map(|c| c.url).unwrap_or_default();
@@ -905,5 +918,47 @@ for line in sys.stdin:
         }
         let accept = &log[0].1["accept"];
         assert!(accept.contains("application/json") && accept.contains("text/event-stream"));
+    }
+
+    /// A wedged stdio server: the call times out, the server and the
+    /// process it started are killed, and a fresh one answers the next call.
+    #[test]
+    fn a_wedged_stdio_server_is_killed_and_restarted() {
+        let dir = scratch("wedged");
+        let pids = dir.join("pids");
+        let script = dir.join("server.sh");
+        std::fs::write(
+            &script,
+            r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}\n' "$id" ;;
+    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"hang"},{"name":"ok"}]}}\n' "$id" ;;
+    *'"name":"hang"'*) sleep 300 & echo $! >> "$PIDS"; wait ;;
+    *'"name":"ok"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"fine"}]}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        let mut cfg = stdio("sh", vec![script.to_string_lossy().into_owned()]);
+        cfg.env.insert("PIDS".into(), pids.to_string_lossy().into_owned());
+        let mut mcp = Mcp::start(vec![("w".into(), cfg, Origin::Global)], scratch("wedged-store"));
+        assert_eq!(mcp.tools().len(), 2, "{:?}", mcp.status().iter().map(|s| &s.detail).collect::<Vec<_>>());
+        let r = mcp.request_on("w", "tools/call", json!({"name": "hang", "arguments": {}}), Duration::from_millis(500), None);
+        assert!(matches!(&r, Err(Fail::Timeout(m)) if m.contains("restarted the server")), "{r:?}");
+        let cancel = AtomicBool::new(false);
+        assert_eq!(mcp.call("mcp__w__ok", &json!({}), &cancel), "fine");
+        // The grandchild the wedged server started went down with it.
+        let pid = std::fs::read_to_string(&pids).unwrap().trim().to_string();
+        let alive = || {
+            std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+        };
+        // Polled: the killed process lingers a moment until it is reaped.
+        let t = std::time::Instant::now();
+        while alive() && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(), "sleep {pid} outlived its server");
     }
 }
