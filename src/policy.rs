@@ -69,7 +69,7 @@ impl Rule {
             return false;
         }
         let Some(p) = &self.pattern else { return true };
-        if tool == "bash" {
+        if is_command_tool(tool) {
             bash_pattern_matches(p, target)
         } else if is_path_tool(tool) {
             path_matches(p, target)
@@ -79,29 +79,21 @@ impl Rule {
     }
 }
 
-/// Map Claude Code / friendly names onto haikucode's tool names.
+/// Map Claude Code / friendly names onto haikucode's tool names (the aliases
+/// live in the tool table, `tools::spec::TOOLS`).
 pub fn canonical_tool(t: &str) -> String {
-    match t.to_ascii_lowercase().as_str() {
-        "bash" | "shell" | "sh" => "bash".into(),
-        "edit" | "edit_file" => "edit_file".into(),
-        "multiedit" | "multi_edit" => "multi_edit".into(),
-        "write" | "write_file" => "write_file".into(),
-        "read" | "read_file" => "read_file".into(),
-        "list" | "ls" | "list_files" => "list_files".into(),
-        "webfetch" | "web_fetch" => "web_fetch".into(),
-        "websearch" | "web_search" => "web_search".into(),
-        "grep" => "grep".into(),
-        "glob" => "glob".into(),
-        "task" | "agent" => "task".into(),
-        _ => t.to_string(),
-    }
+    crate::tools::spec::canonical(t).map_or_else(|| t.to_string(), str::to_string)
 }
 
 fn is_path_tool(tool: &str) -> bool {
-    matches!(
-        tool,
-        "edit_file" | "multi_edit" | "write_file" | "read_file" | "list_files" | "grep" | "glob"
-    )
+    crate::tools::spec::find(tool).is_some_and(|t| t.path_tool())
+}
+
+/// Tools whose target is a shell command: split into segments, matched by
+/// prefix, never auto-allowed past a subshell.
+fn is_command_tool(tool: &str) -> bool {
+    use crate::tools::spec::{find, Target};
+    find(tool).is_some_and(|t| matches!(t.target, Target::Command(_)))
 }
 
 /// Shell-style wildcard match: `*` any run, `?` one char. Case-sensitive.
@@ -323,7 +315,7 @@ impl Policy {
     pub fn check(&self, tool: &str, targets: &[&str]) -> Decision {
         let targets: Vec<String> = if targets.is_empty() {
             vec![String::new()]
-        } else if tool == "bash" {
+        } else if is_command_tool(tool) {
             targets.iter().flat_map(|t| bash_segments(t)).collect()
         } else {
             targets.iter().map(|s| s.to_string()).collect()
@@ -339,7 +331,7 @@ impl Policy {
             }
         }
         // A hidden inner command defeats prefix matching — never auto-allow.
-        if tool == "bash" && targets.iter().any(|t| has_subshell(t)) {
+        if is_command_tool(tool) && targets.iter().any(|t| has_subshell(t)) {
             return Decision::Ask;
         }
         let mut hit: Option<&Rule> = None;
@@ -382,7 +374,7 @@ impl Policy {
 /// the file itself; anything else gets the bare tool name.
 pub fn suggest_rule(tool: &str, target: &str) -> String {
     match tool {
-        "bash" => {
+        _ if is_command_tool(tool) => {
             let segs = bash_segments(target);
             let first = segs.first().map(String::as_str).unwrap_or(target);
             let words: Vec<&str> = first.split_whitespace().collect();
@@ -391,9 +383,9 @@ pub fn suggest_rule(tool: &str, target: &str) -> String {
                 [a, b, ..] if has_subcommands(a) && !b.starts_with('-') => format!("{a} {b}"),
                 [a, ..] => a.to_string(),
             };
-            format!("bash({prefix}:*)")
+            format!("{tool}({prefix}:*)")
         }
-        "edit_file" | "write_file" | "multi_edit" | "read_file" => {
+        _ if is_path_tool(tool) => {
             let p = target.trim_start_matches("./");
             match p.split_once('/') {
                 Some((top, _)) if !top.is_empty() && !p.starts_with('/') => {

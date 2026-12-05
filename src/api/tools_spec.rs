@@ -163,16 +163,30 @@ pub fn tools_spec_with(mcp: &[crate::mcp::McpTool]) -> serde_json::Value {
     spec
 }
 
-/// Tool schema for a sub-agent: same as the parent's but without `task` (no
-/// recursive sub-agents) and without `ask_user` (sub-agents must work
-/// autonomously; the parent handles user interaction).
+/// Tool schema for a sub-agent: the parent's minus what the tool table says a
+/// sub-agent can't use — `task` (no recursive sub-agents) and `ask_user`
+/// (sub-agents work autonomously; the parent handles the user).
 pub fn tools_spec_subagent(mcp: &[crate::mcp::McpTool]) -> serde_json::Value {
     let mut spec = tools_spec_with(mcp);
     if let Some(arr) = spec.as_array_mut() {
         arr.retain(|t| {
-            let name = t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str());
-            !matches!(name, Some("task") | Some("ask_user"))
+            let name = t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("");
+            crate::tools::spec::find(name).is_none_or(|row| row.for_subagent())
         });
     }
     spec
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn subagents_get_every_tool_but_task_and_ask_user() {
+        let names = |v: serde_json::Value| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect()
+        };
+        let all = names(super::tools_spec_with(&[]));
+        let sub = names(super::tools_spec_subagent(&[]));
+        let dropped: Vec<&String> = all.iter().filter(|n| !sub.contains(n)).collect();
+        assert_eq!(dropped, ["ask_user", "task"]);
+    }
 }

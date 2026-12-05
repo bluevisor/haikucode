@@ -10,6 +10,7 @@ mod images;
 mod memory;
 mod search;
 mod shell;
+pub mod spec;
 mod web;
 
 pub use files::{apply_write, edit_preview, list_files, multi_edit_plan, read_file, write_file, write_preview, EditPreview, EditReq};

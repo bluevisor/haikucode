@@ -102,7 +102,7 @@ impl Worker {
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
         let _ = self.ui.send(UiEvent::ToolStart { name: "bash".into(), summary: cmd.to_string() });
         let out = crate::tools::bash(cmd, 120, &cwd, &self.cancel);
-        let ok = !out.starts_with("ERROR");
+        let ok = crate::tools::spec::succeeded(&out);
         let _ = self.ui.send(UiEvent::ToolResult { ok, preview: preview(&out, 40) });
         self.messages.push(Message::user(format!(
             "[The user ran a shell command directly]\n$ {cmd}\n{}",
