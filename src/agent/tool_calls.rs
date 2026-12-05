@@ -289,7 +289,15 @@ impl Worker {
             "write_file" => {
                 let path = s("path");
                 let content = s("content");
-                let (diff, existed) = tools::write_preview(path, content);
+                // A target write_file would refuse is refused before the
+                // prompt, not after the user said yes.
+                let (diff, existed) = match tools::write_preview(path, content) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.result_event(&e);
+                        return e;
+                    }
+                };
                 let _ = self.ui.send(UiEvent::Diff(diff));
                 let verb = if existed { "overwrite" } else { "create" };
                 if ask

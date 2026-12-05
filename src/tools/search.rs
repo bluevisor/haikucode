@@ -1,6 +1,7 @@
 //! Search tools: grep and glob, honoring .gitignore inside a repo.
 
 use super::expand;
+use super::files::open_regular;
 use super::git::git_output;
 use crate::api::{truncate, MAX_TOOL_OUTPUT};
 use std::io::Read;
@@ -38,7 +39,8 @@ pub fn grep(pattern: &str, path: &str, ignore_case: bool) -> String {
     let mut out = String::new();
     let mut hits = 0usize;
     'outer: for f in files {
-        let Ok(fh) = std::fs::File::open(&f) else { continue };
+        // Never a plain open: a FIFO in the tree would block grep forever.
+        let Ok((fh, _)) = open_regular(&f, "", true, "read") else { continue };
         let mut buf = Vec::new();
         if fh.take(1_000_000).read_to_end(&mut buf).is_err() {
             continue;
@@ -128,13 +130,16 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
             if SKIP_DIRS.contains(&name.as_str()) || name.starts_with('.') && name.len() > 1 {
                 continue;
             }
             collect_files(&path, out, depth + 1);
-        } else {
+        } else if ft.is_file() || ft.is_symlink() {
+            // FIFOs, sockets and devices hold no text to search; leaving them
+            // out keeps them from using up the file cap. A symlink is pushed
+            // and checked when opened.
             out.push(path);
         }
     }
@@ -175,6 +180,24 @@ mod tests {
     use super::*;
     use crate::tools::list_files;
     use std::process::Command;
+
+    /// A FIFO in the searched tree used to block grep in open() forever.
+    #[test]
+    #[cfg(unix)]
+    fn grep_skips_fifos_instead_of_blocking() {
+        use crate::tools::files::tests::{mkfifo, within};
+        let dir = std::env::temp_dir().join(format!("haikucode-grep-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "needle\n").unwrap();
+        mkfifo(&dir.join("pipe"));
+        let d = dir.to_string_lossy().into_owned();
+        let out = within(move || grep("needle", &d, false));
+        assert!(out.contains("a.txt:1: needle"), "{out}");
+        let fifo = dir.join("pipe").to_string_lossy().into_owned();
+        assert_eq!(within(move || grep("needle", &fifo, false)), "(no matches)");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn search_tools_honor_gitignore_in_a_repo() {

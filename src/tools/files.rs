@@ -3,39 +3,124 @@
 use super::search::git_ignored_children;
 use super::{deny_symlink, expand};
 use crate::api::{truncate, MAX_TOOL_OUTPUT};
+use std::fs::{File, FileType};
 use std::io::Read;
 use std::path::Path;
+
+// ------------------------------------------------------------ boundary -----
+
+/// The largest file edit_file / multi_edit will load, and write_file will
+/// diff against: past this the edit itself is not what the model should be
+/// doing, and a diff would flood the transcript.
+const EDIT_MAX_BYTES: u64 = 10_000_000;
+
+fn symlink_denied(shown: &str, verb: &str) -> String {
+    format!("DENIED: {shown} is a symlink; {verb} the real path instead.")
+}
+
+/// What a non-regular file is, for the error that refuses it.
+fn kind_of(ft: &FileType) -> &'static str {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if ft.is_fifo() {
+            return "a FIFO";
+        }
+        if ft.is_char_device() || ft.is_block_device() {
+            return "a device";
+        }
+        if ft.is_socket() {
+            return "a socket";
+        }
+    }
+    if ft.is_dir() {
+        "a directory"
+    } else {
+        "a special file"
+    }
+}
+
+fn not_regular(shown: &str, ft: &FileType) -> String {
+    format!("ERROR: {shown} is {}, not a regular file.", kind_of(ft))
+}
+
+/// Open `p` for reading only when it is a regular file, and never block
+/// doing it: a FIFO's open() waits for a writer forever, a device read never
+/// ends (`/dev/zero`), so both are refused before any read. The path is
+/// looked at first (opening a device can itself have effects), opened with
+/// O_NONBLOCK | O_NOCTTY so even a file swapped in meanwhile can't block or
+/// grab the terminal, then the open handle is checked again — no race — and
+/// switched back to blocking reads. `follow` keeps the reads that always
+/// followed symlinks (grep, view_image, `@path`); otherwise a symlink is
+/// refused, atomically (O_NOFOLLOW). Returns the file and its size.
+pub fn open_regular(p: &Path, shown: &str, follow: bool, verb: &str) -> Result<(File, u64), String> {
+    let looked = if follow { std::fs::metadata(p) } else { std::fs::symlink_metadata(p) };
+    match looked {
+        Ok(m) if m.file_type().is_symlink() => return Err(symlink_denied(shown, verb)),
+        Ok(m) if !m.is_file() => return Err(not_regular(shown, &m.file_type())),
+        Ok(_) => {}
+        Err(e) => return Err(format!("ERROR: {e}")),
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = libc::O_NONBLOCK | libc::O_NOCTTY | if follow { 0 } else { libc::O_NOFOLLOW };
+        std::fs::OpenOptions::new().read(true).custom_flags(flags).open(p).map_err(|e| {
+            let link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+            if link && !follow {
+                symlink_denied(shown, verb)
+            } else {
+                format!("ERROR: {e}")
+            }
+        })?
+    };
+    #[cfg(not(unix))]
+    let file = File::open(p).map_err(|e| format!("ERROR: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("ERROR: {e}"))?;
+    if !meta.is_file() {
+        return Err(not_regular(shown, &meta.file_type()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: plain fcntl on a descriptor this function owns.
+        let ok = unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFL);
+            fl >= 0 && libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK) >= 0
+        };
+        if !ok {
+            return Err(format!("ERROR: {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok((file, meta.len()))
+}
+
+/// The whole of a regular file, or an error when it's larger than `cap` —
+/// never a silently cut copy (an edit written back from one would truncate
+/// the file). Checked against the size up front and again while reading, in
+/// case the file grows.
+pub(crate) fn read_regular(p: &Path, shown: &str, cap: u64, follow: bool, verb: &str) -> Result<Vec<u8>, String> {
+    let too_large = |n: u64| format!("ERROR: {shown} is too large ({n} bytes; max {} MB)", cap / 1_000_000);
+    let (file, len) = open_regular(p, shown, follow, verb)?;
+    if len > cap {
+        return Err(too_large(len));
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    file.take(cap + 1).read_to_end(&mut buf).map_err(|e| format!("ERROR: {e}"))?;
+    if buf.len() as u64 > cap {
+        return Err(too_large(buf.len() as u64));
+    }
+    Ok(buf)
+}
 
 // ------------------------------------------------------------ read/list -----
 
 pub fn read_file(path: &str, start: Option<u64>, end: Option<u64>) -> String {
     let p = expand(path);
-    // Open with O_NOFOLLOW so symlinks are refused atomically — no TOCTOU
-    // window between the check and the open.
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&p) {
-            Ok(f) => f,
-            Err(e) => {
-                if let Ok(meta) = std::fs::symlink_metadata(&p) {
-                    if meta.file_type().is_symlink() {
-                        return format!("DENIED: {path} is a symlink; read the real path instead.");
-                    }
-                }
-                return format!("ERROR: {e}");
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let mut file = {
-        if let Some(err) = deny_symlink(&p, path, "read") {
-            return err;
-        }
-        match std::fs::File::open(&p) {
-            Ok(f) => f,
-            Err(e) => return format!("ERROR: {e}"),
-        }
+    let mut file = match open_regular(&p, path, false, "read") {
+        Ok((f, _)) => f,
+        Err(e) => return e,
     };
     // Open and read only up to READ_FILE_LIMIT bytes to avoid OOM on huge files.
     const READ_FILE_LIMIT: usize = 1_000_000; // 1 MB
@@ -193,12 +278,31 @@ pub fn list_files(path: &str) -> String {
 
 // --------------------------------------------------------- write / edit -----
 
-/// Compute a preview diff for an upcoming write (existing content vs new).
-pub fn write_preview(path: &str, content: &str) -> (String, bool) {
+/// Compute a preview diff for an upcoming write (existing content vs new)
+/// and whether the file exists. Runs before the approval prompt, so it must
+/// never hang or follow a link: a symlink or a FIFO/device target is an Err
+/// (write_file would refuse it anyway), and a huge file is described, not
+/// loaded.
+pub fn write_preview(path: &str, content: &str) -> Result<(String, bool), String> {
     let p = expand(path);
-    let existed = p.exists();
-    let old = std::fs::read_to_string(&p).unwrap_or_default();
-    (crate::diff::unified(&old, content, 300), existed)
+    let new_diff = || crate::diff::unified("", content, 300);
+    match std::fs::symlink_metadata(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((new_diff(), false)),
+        Ok(m) if m.file_type().is_symlink() => return Err(symlink_denied(path, "write to")),
+        Ok(m) if !m.is_file() => return Err(not_regular(path, &m.file_type())),
+        _ => {}
+    }
+    let diff = match read_regular(&p, path, EDIT_MAX_BYTES, false, "write to") {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(old) => crate::diff::unified(&old, content, 300),
+            Err(e) => format!("(replacing a {}-byte binary file)\n{}", e.as_bytes().len(), new_diff()),
+        },
+        // Refusals stand; anything else (too large, unreadable) is shown but
+        // doesn't stop the write.
+        Err(e) if e.starts_with("DENIED") => return Err(e),
+        Err(e) => format!("(old content not shown: {})\n{}", e.trim_start_matches("ERROR: "), new_diff()),
+    };
+    Ok((diff, true))
 }
 
 pub fn write_file(path: &str, content: &str) -> String {
@@ -476,34 +580,11 @@ fn closest_hint(data: &str, old_text: &str) -> String {
     )
 }
 
-/// Read a file for editing, refusing symlinks atomically (O_NOFOLLOW).
+/// Read a whole file for editing: a regular file, no symlinks (refused
+/// atomically), at most EDIT_MAX_BYTES, valid UTF-8.
 fn read_for_edit(p: &Path, shown: &str) -> std::result::Result<String, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p) {
-            Ok(mut f) => {
-                let mut s = String::new();
-                std::io::Read::read_to_string(&mut f, &mut s).map_err(|e| format!("ERROR: {e}"))?;
-                Ok(s)
-            }
-            Err(e) => {
-                if let Ok(meta) = std::fs::symlink_metadata(p) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!("DENIED: {shown} is a symlink; edit the real path instead."));
-                    }
-                }
-                Err(format!("ERROR: {e}"))
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        if let Some(err) = deny_symlink(p, shown, "edit") {
-            return Err(err);
-        }
-        std::fs::read_to_string(p).map_err(|e| format!("ERROR: {e}"))
-    }
+    let bytes = read_regular(p, shown, EDIT_MAX_BYTES, false, "edit")?;
+    String::from_utf8(bytes).map_err(|_| format!("ERROR: {shown} is not UTF-8 text; it can't be edited as text."))
 }
 
 pub fn edit_preview(path: &str, old_text: &str, new_text: &str) -> EditPreview {
@@ -552,7 +633,7 @@ pub fn apply_write(path: &str, content: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -731,6 +812,88 @@ mod tests {
         assert!(err.contains("    3\t  let b = 2;"), "real text, numbered like read_file: {err}");
         let none = splice_edit(data, "nothing like it", "x", "").unwrap_err();
         assert!(none.contains("re-read the file"), "{none}");
+    }
+
+    /// Run `f` on a thread and fail instead of hanging the test run when it
+    /// blocks (the bug these tests guard against).
+    #[cfg(unix)]
+    pub(crate) fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked: the call never returned")
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn mkfifo(p: &Path) {
+        let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {}", p.display());
+    }
+
+    /// read_file, edit and the write preview on a FIFO used to block in
+    /// open() forever (the preview before the user even saw a prompt).
+    #[test]
+    #[cfg(unix)]
+    fn fifos_and_devices_are_refused_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("haikucode-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        mkfifo(&fifo);
+        let fp = fifo.to_string_lossy().into_owned();
+        let f = fp.clone();
+        let (read, edit, preview) = within(move || {
+            (read_file(&f, None, None), edit_preview(&f, "a", "b"), write_preview(&f, "x"))
+        });
+        assert!(read.starts_with("ERROR") && read.contains("is a FIFO"), "{read}");
+        assert!(matches!(edit, EditPreview::Err(ref e) if e.contains("is a FIFO")));
+        assert!(preview.unwrap_err().contains("is a FIFO"));
+        let (dev, dir_err) = within(move || {
+            (open_regular(Path::new("/dev/zero"), "/dev/zero", true, "read").err(), read_file(&std::env::temp_dir().to_string_lossy(), None, None))
+        });
+        assert!(dev.unwrap().contains("is a device"));
+        assert!(dir_err.contains("is a directory"), "{dir_err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn whole_file_reads_refuse_past_the_cap_instead_of_cutting() {
+        let dir = std::env::temp_dir().join(format!("haikucode-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "0123456789").unwrap();
+        assert_eq!(read_regular(&f, "a.txt", 10, false, "read").unwrap(), b"0123456789");
+        assert!(read_regular(&f, "a.txt", 9, false, "read").unwrap_err().contains("too large (10 bytes"));
+        // A file past the edit cap (sparse, so the test stays cheap) can't be
+        // edited, and the write preview describes it instead of loading it.
+        let big = dir.join("big.txt");
+        std::fs::File::create(&big).unwrap().set_len(EDIT_MAX_BYTES + 1).unwrap();
+        let bp = big.to_string_lossy();
+        assert!(matches!(edit_preview(&bp, "a", "b"), EditPreview::Err(e) if e.contains("too large")));
+        let (diff, existed) = write_preview(&bp, "new\n").unwrap();
+        assert!(existed && diff.starts_with("(old content not shown:") && diff.contains("too large"), "{diff}");
+        let (diff, existed) = write_preview(&dir.join("fresh.txt").to_string_lossy(), "new\n").unwrap();
+        assert!(!existed && diff.contains("+ new"), "{diff}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_preview_does_not_follow_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("haikucode-wp-ln-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("secret.txt");
+        std::fs::write(&real, "TOKEN=abc\n").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // The target's content must not reach the diff shown to the user.
+        let err = write_preview(&link.to_string_lossy(), "x").unwrap_err();
+        assert!(err.starts_with("DENIED") && !err.contains("TOKEN"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

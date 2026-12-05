@@ -13,7 +13,7 @@ mod shell;
 pub mod spec;
 mod web;
 
-pub use files::{apply_write, edit_preview, list_files, multi_edit_plan, read_file, write_file, write_preview, EditPreview, EditReq};
+pub use files::{apply_write, edit_preview, list_files, multi_edit_plan, open_regular, read_file, write_file, write_preview, EditPreview, EditReq};
 pub use git::{git_autocommit, git_context, git_head, git_rev, git_run, git_status_line, in_git_repo, revert_checkpoints_since};
 pub use images::{image_data_uri, is_image_path};
 pub use memory::{load_memory, recall, remember, todo};
