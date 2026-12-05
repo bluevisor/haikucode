@@ -1,6 +1,6 @@
 //! One user turn: the model/tool loop, Stop hooks, `!cmd` runs and /rewind.
 
-use super::compact::estimate_tokens;
+use super::compact::{estimate_tokens, should_compact};
 use super::tool_calls::parallel_safe;
 use super::{preview, GenerationStats, TurnMark, UiEvent, Worker, AUTO_STEPS};
 use crate::api::{self, Message};
@@ -134,7 +134,7 @@ impl Worker {
             // the estimate. Sub-agents run on their own short-lived history.
             if !quiet && !compact_failed {
                 let used = self.last_prompt.max(estimate_tokens(&self.messages));
-                if used as f64 >= 0.8 * self.ctx_limit().max(1) as f64 {
+                if should_compact(used, self.ctx_limit()) {
                     let _ = self.ui.send(UiEvent::Notice(
                         "context nearly full mid-turn — compacting…".into(),
                     ));
@@ -150,7 +150,7 @@ impl Worker {
                         }
                         // Still over the line: compacting again this turn would
                         // only burn calls (the model re-reads what was summarized).
-                        if estimate_tokens(&self.messages) as f64 >= 0.8 * self.ctx_limit().max(1) as f64 {
+                        if should_compact(estimate_tokens(&self.messages), self.ctx_limit()) {
                             compact_failed = true;
                         }
                     }
@@ -218,18 +218,7 @@ impl Worker {
             // results, which the API rejects on the next request) — keep only
             // the partial text and end the turn.
             if self.cancel.load(Ordering::Relaxed) {
-                if !content.is_empty() {
-                    self.messages.push(Message {
-                        role: "assistant".into(),
-                        content,
-                        images: Vec::new(),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        // Partial chat reasoning still has to go back to
-                        // DeepSeek; a half-signed native turn must not.
-                        native: native.filter(|n| !api::native_is_history_bound(n)),
-                    });
-                }
+                self.messages.extend(kept_on_interrupt(content, native));
                 let _ = self.ui.send(UiEvent::Notice("(interrupted)".into()));
                 return String::new();
             }
@@ -311,5 +300,95 @@ impl Worker {
         }
         let _ = self.ui.send(UiEvent::Notice("(stopped: hit max steps)".into()));
         String::new()
+    }
+}
+
+/// The slice of `msgs` the follow-up suggestion call sees (after the system
+/// prefix, which it always gets): the last `n` messages, minus any leading
+/// `tool` results. A `tool` message whose `tool_calls` fell outside the window
+/// makes OpenAI-style APIs reject the whole request with a 400, which the
+/// suggestion call drops silently, so no suggestion would ever show.
+pub(super) fn suggestion_window(msgs: &[Message], system_len: usize, n: usize) -> std::ops::Range<usize> {
+    let len = msgs.len();
+    let mut start = len.saturating_sub(n).max(system_len).min(len);
+    while start < len && msgs[start].role == "tool" {
+        start += 1;
+    }
+    start..len
+}
+
+/// What enters history from a response cut off by Esc: the partial text only,
+/// or nothing when there was none. Tool calls are deliberately not an input —
+/// half-streamed ones may have truncated args and would never get results,
+/// which the API rejects on the next request. Partial chat reasoning still
+/// has to go back to DeepSeek; a half-signed native turn must not.
+fn kept_on_interrupt(content: String, native: Option<serde_json::Value>) -> Option<Message> {
+    if content.is_empty() {
+        return None;
+    }
+    Some(Message {
+        role: "assistant".into(),
+        content,
+        images: Vec::new(),
+        tool_calls: None,
+        tool_call_id: None,
+        native: native.filter(|n| !api::native_is_history_bound(n)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roles(msgs: &[Message], r: std::ops::Range<usize>) -> Vec<&str> {
+        msgs[r].iter().map(|m| m.role.as_str()).collect()
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message { role: "assistant".into(), ..Message::user(text) }
+    }
+
+    #[test]
+    fn the_suggestion_window_skips_orphaned_tool_results() {
+        let msgs = vec![
+            Message::system("s"),
+            Message::user("go"),
+            assistant("calling"),
+            Message::tool("c1".into(), "r1".into()),
+            Message::tool("c2".into(), "r2".into()),
+            Message::tool("c3".into(), "r3".into()),
+            assistant("done"),
+            Message::user("thanks"),
+            assistant("welcome"),
+        ];
+        // Six back lands on the second tool result: its call is cut off.
+        let w = suggestion_window(&msgs, 1, 6);
+        assert_eq!(roles(&msgs, w), ["assistant", "user", "assistant"]);
+        // A window that includes the call keeps its results.
+        let w = suggestion_window(&msgs, 1, 7);
+        assert_eq!(roles(&msgs, w.clone())[0], "assistant");
+        assert_eq!(w.len(), 7);
+    }
+
+    #[test]
+    fn the_suggestion_window_stays_out_of_the_system_prefix() {
+        let msgs = vec![Message::system("a"), Message::system("b"), Message::user("hi"), assistant("hello")];
+        assert_eq!(suggestion_window(&msgs, 2, 6), 2..4);
+        // All tool results: nothing safe to send.
+        let tools = vec![Message::system("s"), Message::tool("c".into(), "r".into())];
+        assert!(suggestion_window(&tools, 1, 6).is_empty());
+        assert!(suggestion_window(&[], 0, 6).is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_reply_keeps_text_and_chat_reasoning_only() {
+        assert!(kept_on_interrupt(String::new(), None).is_none(), "nothing streamed, nothing kept");
+        let chat = serde_json::json!({"api": "chat", "reasoning": "r"});
+        let m = kept_on_interrupt("half a repl".into(), Some(chat.clone())).unwrap();
+        assert_eq!((m.role.as_str(), m.content.as_str()), ("assistant", "half a repl"));
+        assert!(m.tool_calls.is_none());
+        assert_eq!(m.native, Some(chat));
+        let signed = serde_json::json!({"api": "messages", "parts": []});
+        assert!(kept_on_interrupt("x".into(), Some(signed)).unwrap().native.is_none());
     }
 }
