@@ -386,14 +386,10 @@ fn open_browser(url: &str) {
             return;
         }
     }
-    // Haiku's `open` hands a URL to the preferred browser, like macOS's.
-    #[cfg(any(target_os = "macos", target_os = "haiku"))]
-    let prog = "open";
-    #[cfg(target_os = "windows")]
-    let prog = "explorer";
-    #[cfg(not(any(target_os = "macos", target_os = "haiku", target_os = "windows")))]
-    let prog = "xdg-open";
-    let _ = crate::proc::spawn_reaped(std::process::Command::new(prog).arg(url));
+    // Which program opens a URL is the platform table's call.
+    if let Some(prog) = crate::platform::current().opener {
+        let _ = crate::proc::spawn_reaped(std::process::Command::new(prog).arg(url));
+    }
 }
 
 // ---------------------------------------------------------------------------

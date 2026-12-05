@@ -17,6 +17,7 @@ mod mcp;
 mod money;
 mod native;
 mod oneshot;
+mod platform;
 mod policy;
 mod proc;
 mod sandbox;
@@ -59,15 +60,7 @@ tiny. Avoid heavy installs/compiles unless asked."
 RAM + swap), so builds and compiles are fine when useful."
     };
     // The model assumes GNU/Linux tools unless told otherwise.
-    let shell_rule = if cfg!(target_os = "haiku") {
-        HAIKU_SHELL_RULE
-    } else if cfg!(target_os = "macos") {
-        "\n- The shell is macOS (BSD userland): there is no GNU `timeout` (use the bash tool's \
-`timeout` argument instead), `sed -i` needs an explicit '' suffix, `echo -n` prints a literal \
-`-n` (use printf), and `readlink -f`/`date -d` differ from Linux."
-    } else {
-        ""
-    };
+    let shell_rule = platform::current().shell_rule;
     // Promising checkpoints in a directory with no repo sends the model to a
     // `git log` that isn't there, and lets it edit as if every change could be
     // undone.
@@ -97,22 +90,6 @@ copy (their browser, editor) may be running on this machine.
         cwd = cwd.display()
     )
 }
-
-/// Haiku is not Linux: without this the model reaches for `sudo`, `apt`, `which`
-/// and /proc, and writes into the read-only /boot/system tree.
-const HAIKU_SHELL_RULE: &str = "
-- The OS is Haiku (BeOS lineage), not Linux. The shell is bash with GNU coreutils, but: there is \
-no `sudo` (you already have full rights) and no `which` (use `command -v`); there is no /proc or \
-/sys (use `ps`, `sysinfo`, `listdev`, `df`). HOME is /boot/home.
-- /boot/system is packagefs and read-only. Install software with `pkgman install -y <pkg>` (search \
-with `pkgman search`); put hand-built files in ~/config/non-packaged/{bin,lib,data} instead.
-- Settings live in ~/config/settings, not ~/.config. `finddir B_USER_SETTINGS_DIRECTORY` etc. print \
-the standard paths.
-- Files carry BFS attributes (MIME type, icons): inspect with `listattr`/`catattr`, set with \
-`addattr`. `open <file|url>` opens with the preferred app; GUI apps live in /boot/system/apps and \
-can be scripted with `hey`.
-- Native apps use the C++ Be API (`#include <Application.h>`, link `-lbe`); build with gcc/g++ \
-or `cargo`.";
 
 const HELP: &str = "haikucode — Haiku Code, an agentic coding CLI for Haiku, macOS and Linux
 `hc` is a short alias for `haikucode` in the Haiku package.

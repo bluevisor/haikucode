@@ -4,11 +4,8 @@
 use super::*;
 
 /// Haiku keeps per-user settings in `~/config/settings` (B_USER_SETTINGS_DIRECTORY);
-/// other hosts (the dev Mac, CI) use the XDG-style `~/.config`.
-#[cfg(target_os = "haiku")]
-const CONFIG_SUBDIR: &str = "config/settings/haikucode";
-#[cfg(not(target_os = "haiku"))]
-const CONFIG_SUBDIR: &str = ".config/haikucode";
+/// other hosts (the dev Mac, CI) use the XDG-style `~/.config` — see `platform::caps`.
+const CONFIG_SUBDIR: &str = crate::platform::current().config_subdir;
 
 pub fn config_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());

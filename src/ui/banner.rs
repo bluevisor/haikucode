@@ -5,14 +5,8 @@
 use super::palette::{self};
 use super::types::{BannerColor, Kind, TLine};
 
-/// Names the OS it's running on.
-pub const TAGLINE: &str = if cfg!(target_os = "macos") {
-    "an agentic coding CLI for macOS"
-} else if cfg!(target_os = "linux") {
-    "an agentic coding CLI for Linux"
-} else {
-    "an agentic coding CLI for Haiku"
-};
+/// Names the OS it's running on (see `platform::caps`).
+pub const TAGLINE: &str = crate::platform::current().tagline;
 
 /// 3x5 block glyphs for "HAIKU CODE" (the blank is the word gap). Drawn with
 /// half blocks, two pixel rows per text row, the logo is 37x3 cells; adding a
@@ -30,10 +24,9 @@ const ART_GLYPHS: [&[&str; 5]; 10] = [
     &["###", "#  ", "## ", "#  ", "###"], // E
 ];
 
-/// Whether the Unicode logo is drawn with `▀`/`▄` half blocks. Haiku Terminal's
-/// default font has no block elements and its fallback glyphs are wider than a
-/// cell, so there the logo stays one background-colored cell per pixel.
-pub const HALF_BLOCKS: bool = !cfg!(target_os = "haiku");
+/// Whether the Unicode logo is drawn with `▀`/`▄` half blocks (see
+/// `PlatformCaps::half_blocks`).
+pub const HALF_BLOCKS: bool = crate::platform::current().half_blocks;
 
 /// The glyph table as a grid of cells, one column between glyphs.
 fn art_cells() -> Vec<Vec<bool>> {
