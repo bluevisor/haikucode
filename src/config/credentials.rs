@@ -52,14 +52,13 @@ impl Config {
         &self.api_key
     }
 
-    /// Does this provider accept OpenAI-style `image_url` content parts?
-    /// DeepSeek Flash (V4.1) takes images; V4 Pro and Zhipu are text-only and
-    /// reject the variant. Most others accept it.
+    /// Does the active model accept OpenAI-style `image_url` content parts,
+    /// as far as the provider's row knows (`ProviderSpec::images`)?
     pub fn supports_images(&self) -> bool {
-        match self.provider.as_str() {
-            "deepseek" => self.model.to_ascii_lowercase().contains("flash"),
-            "zai" => false,
-            _ => true,
+        match spec(&self.provider).images {
+            ImageRule::All => true,
+            ImageRule::Never => false,
+            ImageRule::ModelContains(tag) => self.model.to_ascii_lowercase().contains(tag),
         }
     }
 

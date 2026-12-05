@@ -10,16 +10,14 @@ impl Config {
         self.max_tool_calls.map_or(AUTO_STEPS, |n| n.get() as usize)
     }
 
-    /// The temperature to request, if any: the configured one, else 0.2 for
-    /// DeepSeek (whose docs want a low one for code, and what haikucode always
-    /// sent), else none at all. Forcing a low temperature on reasoning models
-    /// sends them into repetition loops (Qwen wants 0.6–1.0), and OpenAI's
-    /// reasoning models reject any value but 1.
+    /// The temperature to request, if any: the model's, else the global
+    /// one, else the provider's default (`ProviderSpec::temperature`: 0.2
+    /// for DeepSeek, none elsewhere).
     pub fn temperature(&self) -> Option<f64> {
         self.model_settings()
             .and_then(|m| m.temperature)
             .or(self.temperature)
-            .or_else(|| (self.provider == "deepseek").then_some(0.2))
+            .or(spec(&self.provider).temperature)
     }
 
     /// The protocol to speak: the `api` setting, else the provider's own

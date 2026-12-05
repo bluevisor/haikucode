@@ -173,6 +173,45 @@ pub struct BuiltinPrices {
     pub currency: &'static str,
 }
 
+/// How a provider's chat/completions endpoint takes the `reasoning` setting:
+/// only fields it accepts (OpenAI 400s on unknown ones). The Messages and
+/// Responses adapters carry their own (see `crate::native`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningDialect {
+    /// Self-hosted servers (Splash, vLLM, SGLang, llama.cpp): the chat
+    /// template's thinking switch, plus `reasoning_effort` for those that
+    /// read it.
+    ChatTemplate,
+    /// DeepSeek V4: thinking on/off plus an effort dial of low/high/max.
+    DeepSeek,
+    /// Zhipu switches thinking on or off; there's no effort dial.
+    ThinkingSwitch,
+    /// `reasoning_effort` up to high, `none` for off (Google, Groq).
+    Effort,
+    /// OpenAI's `reasoning_effort`: as `Effort`, but xhigh where the model
+    /// has it.
+    OpenAiEffort,
+    /// A `reasoning` object the gateway maps to each model's own setting.
+    /// OpenRouter's scale ends at xhigh (`max: false`); Vercel's AI Gateway
+    /// goes up to max.
+    ReasoningObject { max: bool },
+    /// Nothing: Anthropic's own Messages API carries effort; its compat
+    /// endpoint isn't mapped.
+    Unmapped,
+}
+
+/// Which models at a provider take OpenAI-style `image_url` parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRule {
+    /// Most servers accept the variant (a model that doesn't is learned
+    /// from its 4xx, see `api::http`).
+    All,
+    /// Text-only: the provider rejects the variant outright.
+    Never,
+    /// Only models whose (lowercased) name contains this.
+    ModelContains(&'static str),
+}
+
 /// Everything haikucode knows about one provider, in one row: where it lives,
 /// how it signs in, what it costs and which protocol it speaks. Call sites ask
 /// `spec(name)` instead of matching on provider names, so adding a preset is
@@ -203,6 +242,17 @@ pub struct ProviderSpec {
     /// `thinking` field), so loading it means reasoning "medium" here and
     /// nothing anywhere else.
     pub legacy_thinking: bool,
+    /// The temperature sent when none is configured. Unset for most:
+    /// forcing a low one on reasoning models sends them into repetition
+    /// loops (Qwen wants 0.6–1.0), and OpenAI's reasoning models reject any
+    /// value but 1.
+    pub temperature: Option<f64>,
+    /// How chat/completions carries the `reasoning` setting.
+    pub reasoning: ReasoningDialect,
+    /// Send `prompt_cache_key` on chat/completions (OpenAI routes requests
+    /// sharing a key to the same cache; strict servers reject the field).
+    pub cache_key: bool,
+    pub images: ImageRule,
 }
 
 const fn prices(input: f64, output: f64, cached: f64) -> Option<BuiltinPrices> {
@@ -223,6 +273,10 @@ static CUSTOM: ProviderSpec = ProviderSpec {
     prices: None,
     api: ApiKind::Chat,
     legacy_thinking: false,
+    temperature: None,
+    reasoning: ReasoningDialect::ChatTemplate,
+    cache_key: false,
+    images: ImageRule::All,
 };
 
 /// The presets, in picker order; the first is the default provider.
@@ -235,6 +289,12 @@ pub const SPECS: &[ProviderSpec] = &[
         key_url: Some("platform.deepseek.com/api_keys"),
         prices: Some(BuiltinPrices { input: 0.15, output: 0.60, cached: DEEPSEEK_CACHE_HIT_PRICE, currency: "USD" }),
         legacy_thinking: true,
+        // DeepSeek's docs want a low temperature for code, and it's what
+        // haikucode always sent.
+        temperature: Some(0.2),
+        reasoning: ReasoningDialect::DeepSeek,
+        // Flash (V4.1) takes images; V4 Pro rejects the variant.
+        images: ImageRule::ModelContains("flash"),
         ..CUSTOM
     },
     ProviderSpec {
@@ -260,6 +320,8 @@ pub const SPECS: &[ProviderSpec] = &[
         }),
         prices: prices(0.15, 0.60, 0.075),
         api: ApiKind::Responses,
+        reasoning: ReasoningDialect::OpenAiEffort,
+        cache_key: true,
         ..CUSTOM
     },
     ProviderSpec {
@@ -271,6 +333,7 @@ pub const SPECS: &[ProviderSpec] = &[
         no_sub_reason: Some("Claude Pro/Max sign-in isn't available: Anthropic only allows it in its own apps"),
         prices: prices(15.0, 75.0, 1.50),
         api: ApiKind::Messages,
+        reasoning: ReasoningDialect::Unmapped,
         ..CUSTOM
     },
     ProviderSpec {
@@ -280,6 +343,7 @@ pub const SPECS: &[ProviderSpec] = &[
         key_env: &["HAIKUCODE_API_KEY", "GROQ_API_KEY"],
         key_url: Some("console.groq.com/keys"),
         prices: prices(0.59, 0.79, 0.059),
+        reasoning: ReasoningDialect::Effort,
         ..CUSTOM
     },
     ProviderSpec {
@@ -289,6 +353,7 @@ pub const SPECS: &[ProviderSpec] = &[
         key_env: &["HAIKUCODE_API_KEY", "OPENROUTER_API_KEY"],
         key_url: Some("openrouter.ai/settings/keys"),
         prices: prices(0.15, 0.60, 0.075),
+        reasoning: ReasoningDialect::ReasoningObject { max: false },
         ..CUSTOM
     },
     ProviderSpec {
@@ -299,6 +364,7 @@ pub const SPECS: &[ProviderSpec] = &[
         key_url: Some("aistudio.google.com/apikey"),
         no_sub_reason: Some("Gemini sign-in isn't available yet: it needs Google's Code Assist API"),
         prices: prices(0.30, 2.50, 0.03),
+        reasoning: ReasoningDialect::Effort,
         ..CUSTOM
     },
     ProviderSpec {
@@ -314,6 +380,9 @@ pub const SPECS: &[ProviderSpec] = &[
         }),
         prices: prices(0.60, 2.20, 0.06),
         legacy_thinking: true,
+        reasoning: ReasoningDialect::ThinkingSwitch,
+        // Zhipu's models are text-only and reject the variant.
+        images: ImageRule::Never,
         ..CUSTOM
     },
     ProviderSpec {
@@ -323,6 +392,7 @@ pub const SPECS: &[ProviderSpec] = &[
         key_env: &["HAIKUCODE_API_KEY", "AI_GATEWAY_API_KEY"],
         key_url: Some("vercel.com → AI Gateway → API Keys"),
         prices: prices(3.00, 15.0, 0.30),
+        reasoning: ReasoningDialect::ReasoningObject { max: true },
         ..CUSTOM
     },
 ];
