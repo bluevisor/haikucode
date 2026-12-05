@@ -321,6 +321,23 @@ fn a_saved_key_is_kept_with_enter_and_esc_goes_back_a_step() {
     assert!(rx.try_iter().next().is_none(), "backing out sends nothing");
 }
 
+/// The TUI's sign-in step and the first-run wizard word a subscription the
+/// same way (the plans it comes with included): both read the spec row.
+#[test]
+fn sign_in_rows_match_the_setup_wizard() {
+    use crate::config::AuthMethod;
+    for s in crate::config::SPECS.iter().filter(|s| s.sub.is_some()) {
+        let mut app = App::new(test_ui_config(), Vec::new());
+        let (h, _rx) = test_handles();
+        app.open_provider_picker();
+        pick_row(&mut app, &h, s.name);
+        let want = crate::config::method_long(s.name, AuthMethod::Sub, &app.settings);
+        assert!(want.contains("(Plus / Pro / Business)") || s.name != "openai", "{want}");
+        let items = &app.picker.as_ref().unwrap().items;
+        assert!(items.iter().any(|i| i.contains(&want)), "{want:?} not in {items:?}");
+    }
+}
+
 #[test]
 fn chatgpt_sign_in_then_model_and_a_refused_key_goes_back() {
     use crate::ui::types::{PickAction, ProviderStep};

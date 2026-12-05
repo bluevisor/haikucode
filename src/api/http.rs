@@ -120,10 +120,29 @@ fn model_key(cfg: &Config) -> String {
     format!("{}/{}", cfg.provider, cfg.model)
 }
 
-/// Can the active model see images? False for the providers known to be
-/// text-only and for any model that has rejected an image this run.
+/// What the active model takes this run: its static caps (`Config::caps`)
+/// with what it has refused folded in. Every request decides from this once,
+/// in `prepare`, so the payload and the retry policy can't disagree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Effective {
+    images: bool,
+    tools: bool,
+    system: bool,
+}
+
+fn effective(cfg: &Config, learned: &Learned) -> Effective {
+    let key = model_key(cfg);
+    Effective {
+        images: cfg.caps().images && !learned.has(&key, Refusal::Images),
+        tools: !learned.has(&key, Refusal::Tools),
+        system: !learned.has(&key, Refusal::System),
+    }
+}
+
+/// Can the active model see images? False for the models a provider row
+/// knows are text-only and for any model that has rejected an image this run.
 pub fn takes_images(cfg: &Config) -> bool {
-    cfg.supports_images() && !with_learned(|l| l.has(&model_key(cfg), Refusal::Images))
+    with_learned(|l| effective(cfg, l).images)
 }
 
 /// A 4xx that blames the images in the request (e.g. Vercel's "This API
@@ -217,22 +236,29 @@ struct ReqShape {
 }
 
 /// One attempt's request for the active model: `messages` reshaped for what
-/// it refused this run (None when it takes them as they are), and the shape
-/// of what goes out. `with_tools` says whether the caller offers tools.
+/// it can't take (None when it takes them as they are), and the shape of
+/// what goes out. `with_tools` says whether the caller offers tools. The
+/// only place images are dropped: every protocol sends what this returns.
 fn prepare(learned: &Learned, cfg: &Config, messages: &[Message], with_tools: bool) -> (Option<Vec<Message>>, ReqShape) {
-    let key = model_key(cfg);
-    let no_tools = with_tools && learned.has(&key, Refusal::Tools);
-    let no_system = learned.has(&key, Refusal::System);
-    let reshaped = (no_tools || no_system).then(|| {
-        let out = if no_tools { without_tools(messages) } else { messages.to_vec() };
-        if no_system { without_system(&out) } else { out }
+    let caps = effective(cfg, learned);
+    let no_tools = with_tools && !caps.tools;
+    let no_system = !caps.system;
+    // Drop the payload, not just the multimodal form: serializing a message
+    // as-is would ship the base64 blobs in an `images` field.
+    let no_images = !caps.images && messages.iter().any(|m| !m.images.is_empty());
+    let reshaped = (no_tools || no_system || no_images).then(|| {
+        let mut out = if no_tools { without_tools(messages) } else { messages.to_vec() };
+        if no_system {
+            out = without_system(&out);
+        }
+        if no_images {
+            out.iter_mut().for_each(|m| m.images.clear());
+        }
+        out
     });
     let sent = reshaped.as_deref().unwrap_or(messages);
     let shape = ReqShape {
-        // chat_stream strips images from a model that doesn't take them.
-        images: cfg.supports_images()
-            && !learned.has(&key, Refusal::Images)
-            && sent.iter().any(|m| !m.images.is_empty()),
+        images: sent.iter().any(|m| !m.images.is_empty()),
         system: sent.iter().any(|m| m.role == "system"),
         tools: with_tools && !no_tools,
     };
@@ -454,6 +480,27 @@ mod tests {
     const GEMINI_TOOLS: &str = r#"[{"error":{"code":400,"message":"Function calling is not enabled for models/antigravity-preview-test","status":"INVALID_ARGUMENT"}}]"#;
     const GEMINI_SYSTEM: &str = r#"[{"error":{"code":400,"message":"Developer instruction is not enabled for models/antigravity-nosystem-test","status":"INVALID_ARGUMENT"}}]"#;
 
+    /// A model its provider row knows is text-only never gets images, with
+    /// nothing learned: the payload, the shape and `takes_images` agree.
+    #[test]
+    fn a_known_text_only_model_is_sent_no_images() {
+        let learned = Learned::default();
+        let with_img = [Message::system("sys"), Message::user_with_images("look", vec!["data:image/png;base64,AAAA".into()])];
+        for (provider, model) in [("deepseek", "deepseek-v4-pro"), ("zai", "glm-5.2")] {
+            let cfg = Config { provider: provider.into(), model: model.into(), ..Config::default() };
+            let (sent, shape) = prepare(&learned, &cfg, &with_img, true);
+            let sent = sent.expect("reshaped");
+            assert!(!shape.images && sent.iter().all(|m| m.images.is_empty()), "{model}");
+            assert_eq!(sent[1].content, "look", "the text stays");
+            let wire = super::super::payload::messages_payload(&sent, model);
+            assert!(wire[1].get("images").is_none() && wire[1]["content"] == "look", "{model}: {}", wire[1]);
+            assert!(!effective(&cfg, &learned).images);
+        }
+        let flash = Config::default();
+        let (sent, shape) = prepare(&learned, &flash, &with_img, true);
+        assert!(sent.is_none() && shape.images, "DeepSeek Flash sees images as they are");
+    }
+
     #[test]
     fn a_text_only_rejection_drops_the_images_once() {
         let cfg = Config { provider: "vercel".into(), model: "reflection/beam-free".into(), ..Config::default() };
@@ -472,6 +519,9 @@ mod tests {
         learned.learn(&model_key(&cfg), Refusal::Images);
         let (_, shape) = prepare(&learned, &cfg, &with_img, true);
         assert!(!shape.images);
+        let (sent, _) = prepare(&learned, &cfg, &with_img, true);
+        assert!(sent.unwrap().iter().all(|m| m.images.is_empty()), "the request itself carries none");
+        assert!(!effective(&cfg, &learned).images);
         assert_eq!(next_step(&err(400, VERCEL), 2, RESILIENT, shape, 0), Step::Fail);
         let other = Config { model: "anthropic/claude-sonnet-5.5".into(), ..cfg.clone() };
         assert!(prepare(&learned, &other, &with_img, true).1.images, "other models keep images");

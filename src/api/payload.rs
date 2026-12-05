@@ -2,17 +2,17 @@
 //! per-provider reasoning fields.
 
 use super::Message;
-use crate::config::Config;
+use crate::config::{spec, Config, ReasoningDialect};
 
-/// Serialize messages for the API request. When `supports_images` is true, a
-/// message with images becomes the OpenAI multimodal form (`content` as an array
-/// of text + image_url parts); otherwise images are silently dropped and the
-/// message serializes as plain text (DeepSeek V4 Pro and Zhipu reject `image_url`).
+/// Serialize messages for the API request. A message with images becomes the
+/// OpenAI multimodal form (`content` as an array of text + image_url parts);
+/// a model that can't see them never gets here with any (`http::prepare`
+/// drops them first: DeepSeek V4 Pro and Zhipu reject `image_url`).
 ///
 /// An assistant turn that streamed `reasoning_content` from this same `model`
 /// gets it back on the wire: DeepSeek's thinking mode returns 400 on a request
 /// with tools unless every earlier assistant turn carries its reasoning.
-pub(super) fn messages_payload(messages: &[Message], supports_images: bool, model: &str) -> Vec<serde_json::Value> {
+pub(super) fn messages_payload(messages: &[Message], model: &str) -> Vec<serde_json::Value> {
     messages
         .iter()
         .map(|m| {
@@ -37,13 +37,6 @@ pub(super) fn messages_payload(messages: &[Message], supports_images: bool, mode
             };
             if m.images.is_empty() {
                 return plain(m);
-            }
-            if !supports_images {
-                // Drop the payload, not just the multimodal form: serializing
-                // `m` as-is would ship the base64 blobs in an `images` field.
-                let mut stripped = m.clone();
-                stripped.images.clear();
-                return plain(&stripped);
             }
             let mut parts: Vec<serde_json::Value> = Vec::new();
             if !m.content.is_empty() {
@@ -101,9 +94,9 @@ pub(crate) fn cache_key(messages: &[Message]) -> String {
     format!("haikucode-{h:016x}")
 }
 
-/// chat/completions request fields that carry the `reasoning` setting, per
-/// provider — only fields that provider accepts (OpenAI 400s on unknown
-/// ones). "auto" sends nothing, leaving the model's own default.
+/// chat/completions request fields that carry the `reasoning` setting, in
+/// the provider's dialect (`ProviderSpec::reasoning`). "auto" sends nothing,
+/// leaving the model's own default.
 pub(crate) fn reasoning_fields(cfg: &Config) -> Vec<(&'static str, serde_json::Value)> {
     use serde_json::json;
     let level = cfg.reasoning.as_str();
@@ -114,28 +107,21 @@ pub(crate) fn reasoning_fields(cfg: &Config) -> Vec<(&'static str, serde_json::V
     let top = matches!(level, "xhigh" | "max");
     // Most effort dials stop at high.
     let effort = if off { "none" } else if top { "high" } else { level };
-    match cfg.provider.as_str() {
-        // DeepSeek V4: thinking on/off plus an effort dial of low/high/max.
-        "deepseek" if off => vec![("thinking", json!({"type": "disabled"}))],
-        "deepseek" => vec![
+    match spec(&cfg.provider).reasoning {
+        ReasoningDialect::DeepSeek if off => vec![("thinking", json!({"type": "disabled"}))],
+        ReasoningDialect::DeepSeek => vec![
             ("thinking", json!({"type": "enabled"})),
             ("reasoning_effort", json!(if top { "max" } else if level == "low" { "low" } else { "high" })),
         ],
-        // Zhipu switches thinking on or off; there's no effort dial.
-        "zai" => vec![("thinking", json!({"type": if off { "disabled" } else { "enabled" }}))],
-        "openai" if top => vec![("reasoning_effort", json!(crate::native::openai_top_effort(&cfg.model)))],
-        "openai" | "google" | "groq" => vec![("reasoning_effort", json!(effort))],
-        // OpenRouter's scale ends at xhigh and maps it to each model's own.
-        "openrouter" if top => vec![("reasoning", json!({"effort": "xhigh"}))],
-        // Vercel's AI Gateway takes the same object, up to max, and maps it
-        // to each provider's own setting.
-        "vercel" => vec![("reasoning", if off { json!({"enabled": false}) } else { json!({"effort": level}) })],
-        "openrouter" => vec![("reasoning", if off { json!({"enabled": false}) } else { json!({"effort": level}) })],
-        // Its own Messages API carries effort; the compat endpoint isn't mapped.
-        "anthropic" => Vec::new(),
-        // Self-hosted servers (Splash, vLLM, SGLang, llama.cpp): the chat
-        // template's thinking switch, plus effort for those that read it.
-        _ => vec![
+        ReasoningDialect::ThinkingSwitch => vec![("thinking", json!({"type": if off { "disabled" } else { "enabled" }}))],
+        ReasoningDialect::OpenAiEffort if top => vec![("reasoning_effort", json!(cfg.caps().effort.openai_top))],
+        ReasoningDialect::OpenAiEffort | ReasoningDialect::Effort => vec![("reasoning_effort", json!(effort))],
+        ReasoningDialect::ReasoningObject { max: false } if top => vec![("reasoning", json!({"effort": "xhigh"}))],
+        ReasoningDialect::ReasoningObject { .. } => {
+            vec![("reasoning", if off { json!({"enabled": false}) } else { json!({"effort": level}) })]
+        }
+        ReasoningDialect::Unmapped => Vec::new(),
+        ReasoningDialect::ChatTemplate => vec![
             ("chat_template_kwargs", json!({"enable_thinking": !off})),
             ("reasoning_effort", json!(effort)),
         ],
@@ -185,10 +171,10 @@ mod tests {
         let cfg = Config::default();
         let mut turn = Message { role: "assistant".into(), content: String::new(), images: vec![], tool_calls: None, tool_call_id: None, native: None };
         turn.native = chat_native(&cfg, "Need to read the file.".into(), false);
-        let v = &messages_payload(&[turn.clone()], true, &cfg.model)[0];
+        let v = &messages_payload(&[turn.clone()], &cfg.model)[0];
         assert_eq!(v["reasoning_content"], "Need to read the file.");
         assert!(v.get("native").is_none(), "{v}");
-        let v = &messages_payload(&[turn.clone()], true, "deepseek-v4-pro")[0];
+        let v = &messages_payload(&[turn.clone()], "deepseek-v4-pro")[0];
         assert!(v.get("reasoning_content").is_none(), "another model never sees it: {v}");
         // It rides along in saved sessions, so a resumed run can replay it.
         let back: Message = serde_json::from_str(&serde_json::to_string(&turn).unwrap()).unwrap();
@@ -208,10 +194,10 @@ mod tests {
         turn.native = chat_native(&cfg, String::new(), true);
         // Survives a saved session.
         let turn: Message = serde_json::from_str(&serde_json::to_string(&turn).unwrap()).unwrap();
-        let v = &messages_payload(std::slice::from_ref(&turn), true, &cfg.model)[0];
+        let v = &messages_payload(std::slice::from_ref(&turn), &cfg.model)[0];
         assert_eq!(v["tool_calls"][0]["extra_content"], sig, "{v}");
         assert!(v.get("reasoning_content").is_none(), "{v}");
-        let v = &messages_payload(&[turn], true, "deepseek-v4-pro")[0];
+        let v = &messages_payload(&[turn], "deepseek-v4-pro")[0];
         assert!(v["tool_calls"][0].get("extra_content").is_none(), "another model never sees it: {v}");
         assert_eq!(v["tool_calls"][0]["function"]["name"], "list_files");
     }
@@ -220,18 +206,16 @@ mod tests {
     fn native_turns_never_reach_chat_completions() {
         let mut m = Message::user("hi");
         m.native = Some(serde_json::json!({"api": "messages", "parts": []}));
-        let v = &messages_payload(&[m], true, "m")[0];
+        let v = &messages_payload(&[m], "m")[0];
         assert!(v.get("native").is_none(), "{v}");
         assert_eq!(v["content"], "hi");
     }
 
     #[test]
-    fn images_are_dropped_entirely_for_providers_without_vision() {
+    fn images_go_out_as_multimodal_parts() {
         let m = Message::user_with_images("look", vec!["data:image/png;base64,AAAA".into()]);
-        let v = &messages_payload(std::slice::from_ref(&m), false, "m")[0];
+        let v = &messages_payload(&[m], "m")[0];
+        assert_eq!(v["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
         assert!(v.get("images").is_none(), "{v}");
-        assert_eq!(v["content"], "look");
-        let v = &messages_payload(&[m], true, "m")[0];
-        assert!(v["content"].is_array());
     }
 }

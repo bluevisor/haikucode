@@ -142,7 +142,7 @@ impl Config {
         // to "medium" for a local Qwen would switch reasoning on that
         // the user never actually had.
         if let Some(true) = v.get("thinking").and_then(|x| x.as_bool()) {
-            if matches!(cfg.provider.as_str(), "deepseek" | "zai") {
+            if spec(&cfg.provider).legacy_thinking {
                 cfg.reasoning = Reasoning::Medium;
             }
         }

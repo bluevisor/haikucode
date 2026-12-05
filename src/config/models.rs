@@ -10,21 +10,24 @@ impl Config {
         self.max_tool_calls.map_or(AUTO_STEPS, |n| n.get() as usize)
     }
 
-    /// The temperature to request, if any: the configured one, else 0.2 for
-    /// DeepSeek (whose docs want a low one for code, and what haikucode always
-    /// sent), else none at all. Forcing a low temperature on reasoning models
-    /// sends them into repetition loops (Qwen wants 0.6–1.0), and OpenAI's
-    /// reasoning models reject any value but 1.
+    /// The temperature to request, if any: the model's, else the global
+    /// one, else the provider's default (`ProviderSpec::temperature`: 0.2
+    /// for DeepSeek, none elsewhere).
     pub fn temperature(&self) -> Option<f64> {
         self.model_settings()
             .and_then(|m| m.temperature)
             .or(self.temperature)
-            .or_else(|| (self.provider == "deepseek").then_some(0.2))
+            .or(spec(&self.provider).temperature)
     }
 
-    /// The protocol to speak: the `api` setting, else Anthropic's own
-    /// Messages API for the anthropic preset, OpenAI's Responses API for the
-    /// openai preset, and chat/completions for everyone else.
+    /// What the active model can do (see `model_caps`).
+    pub fn caps(&self) -> ModelCaps {
+        model_caps(&self.provider, &self.model)
+    }
+
+    /// The protocol to speak: the `api` setting, else the provider's own
+    /// (`ProviderSpec::api`: Messages for anthropic, Responses for openai,
+    /// chat/completions for everyone else).
     pub fn api_kind(&self) -> ApiKind {
         if self.chatgpt_sub() {
             return ApiKind::Responses; // the Codex backend speaks only Responses
@@ -33,16 +36,12 @@ impl Config {
             Some("messages" | "anthropic") => ApiKind::Messages,
             Some("responses") => ApiKind::Responses,
             Some("chat" | "chat_completions" | "openai") => ApiKind::Chat,
-            _ => match self.provider.as_str() {
-                "anthropic" => ApiKind::Messages,
-                "openai" => ApiKind::Responses,
-                _ => ApiKind::Chat,
-            },
+            _ => spec(&self.provider).api,
         }
     }
 
     /// The price list that applies to `provider`: the user-set one from
-    /// `prices`, else the built-in `PRICES` table. `None` for a custom server
+    /// `prices`, else the preset's built-in list (`ProviderSpec::prices`). `None` for a custom server
     /// with no known price (its cost readout is hidden).
     pub fn price_list_for(&self, provider: &str) -> Option<PriceList> {
         self.prices.get(provider).cloned().or_else(|| built_in_prices(provider))
@@ -169,7 +168,7 @@ impl Config {
     pub fn effective_context_window_with(&self, detected: Option<u32>) -> u32 {
         self.pinned_context_window()
             .or(detected.filter(|n| *n > 0))
-            .unwrap_or_else(|| known_context_window(&self.model))
+            .unwrap_or_else(|| self.caps().context_window)
     }
 
     /// `effective_context_window_with` before any provider detection.
@@ -211,7 +210,8 @@ impl Config {
         if let Some(c) = self.custom_providers.iter_mut().find(|c| c.name == self.provider) {
             c.base_url = base_url;
             c.model = model;
-        } else if let Some((_, preset_url, _)) = PROVIDERS.iter().find(|(n, _, _)| *n == self.provider) {
+        } else if is_builtin_provider(&self.provider) {
+            let preset_url = spec(&self.provider).base_url;
             let url = (base_url.trim_end_matches('/') != preset_url.trim_end_matches('/') && !base_url.is_empty())
                 .then_some(base_url);
             self.presets.insert(self.provider.clone(), PresetState { base_url: url, model });

@@ -52,17 +52,6 @@ impl Config {
         &self.api_key
     }
 
-    /// Does this provider accept OpenAI-style `image_url` content parts?
-    /// DeepSeek Flash (V4.1) takes images; V4 Pro and Zhipu are text-only and
-    /// reject the variant. Most others accept it.
-    pub fn supports_images(&self) -> bool {
-        match self.provider.as_str() {
-            "deepseek" => self.model.to_ascii_lowercase().contains("flash"),
-            "zai" => false,
-            _ => true,
-        }
-    }
-
     /// Resolve the effective API key for the current provider: its saved key,
     /// else its environment variable (so a provider whose key lives only in
     /// the environment works after a switch, as the picker promises).
@@ -110,7 +99,7 @@ impl Config {
 
     /// Signed in to OpenAI with ChatGPT: requests go to the Codex backend.
     pub fn chatgpt_sub(&self) -> bool {
-        self.provider == "openai" && self.uses_sub()
+        spec(&self.provider).sub.is_some_and(|s| s.codex_backend) && self.uses_sub()
     }
 
     /// The base URL requests go to: the configured one, except where the

@@ -127,8 +127,7 @@ impl App {
                     rows.push((AuthChoice::SignOut, format!("Sign out of {sub}")));
                 }
                 AuthMethod::Sub => {
-                    let plans = if name == "openai" { " (Plus / Pro / Business)" } else { "" };
-                    rows.push((AuthChoice::SignIn, format!("{sub} subscription{plans} — sign in in your browser")));
+                    rows.push((AuthChoice::SignIn, format!("{} — sign in in your browser", crate::auth::sub_offer(&name))));
                 }
                 AuthMethod::Plan => {
                     let plan = coding_plan_label(&name);

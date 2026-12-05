@@ -231,7 +231,7 @@ pub(crate) fn anthropic_body(cfg: &Config, messages: &[Message], tools: Option<&
         "off" => body["output_config"] = json!({"effort": "low"}),
         level => {
             body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
-            body["output_config"] = json!({"effort": anthropic_effort(&cfg.model, level)});
+            body["output_config"] = json!({"effort": cfg.caps().effort.claude(level)});
         }
     }
     body
@@ -385,55 +385,6 @@ pub(crate) fn anthropic_stream(
 
 // --------------------------------------------------------------- Responses
 
-/// OpenAI models that reason (and so return encrypted reasoning items).
-fn openai_reasoning_model(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
-    let m = m.rsplit('/').next().unwrap_or(&m);
-    ["o1", "o3", "o4", "gpt-5", "codex"].iter().any(|p| m.starts_with(p)) || m.contains("gpt-oss")
-}
-
-/// The Messages `output_config.effort` for a haikucode level. Every current
-/// model takes low…max; `xhigh` arrived with Opus 4.7, so the 4.6 models get
-/// `high` for it, and Opus 4.5 tops out at `high`.
-fn anthropic_effort<'a>(model: &str, level: &'a str) -> &'a str {
-    let m = model.to_ascii_lowercase();
-    match level {
-        "xhigh" if m.contains("4-6") => "high",
-        "xhigh" | "max" if m.contains("opus-4-5") => "high",
-        l => l,
-    }
-}
-
-/// OpenAI models that take `xhigh` effort: GPT-5.2 and later, and the
-/// codex-max models. Older ones top out at `high`.
-pub(crate) fn openai_has_xhigh(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
-    let m = m.rsplit('/').next().unwrap_or(&m);
-    let minor = m.strip_prefix("gpt-5.").and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok());
-    minor.is_some_and(|n| n >= 2) || m.contains("codex-max")
-}
-
-/// `xhigh`/`max` for OpenAI: `xhigh` where the model has it (OpenAI has no
-/// `max`), else `high`.
-pub(crate) fn openai_top_effort(model: &str) -> &'static str {
-    if openai_has_xhigh(model) { "xhigh" } else { "high" }
-}
-
-/// The Responses `reasoning.effort` for a haikucode level. "off" is each
-/// family's floor: `none` on gpt-5.1 and later, `minimal` on the original
-/// gpt-5 models, `low` on the o-series.
-fn responses_effort(model: &str, level: &str) -> &'static str {
-    match level {
-        "low" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        "xhigh" | "max" => openai_top_effort(model),
-        _ if model.starts_with('o') => "low",
-        _ if model.starts_with("gpt-5") && !model.starts_with("gpt-5.") => "minimal",
-        _ => "none",
-    }
-}
-
 /// A stored output item made ready to send back as input: with `store`
 /// false nothing is persisted server-side, so item ids other than a reasoning
 /// item's (which carries its own encrypted content) would dangle.
@@ -523,12 +474,13 @@ pub(crate) fn responses_body(cfg: &Config, messages: &[Message], tools: Option<&
     } else if let Some(t) = cfg.temperature() {
         body["temperature"] = json!(t);
     }
-    let reasoner = openai_reasoning_model(&cfg.model);
+    let caps = cfg.caps();
+    let reasoner = caps.openai_reasoner;
     let level = cfg.reasoning.as_str();
     if reasoner || level != "auto" {
         let mut r = json!({});
         if level != "auto" {
-            r["effort"] = json!(responses_effort(&cfg.model, level));
+            r["effort"] = json!(caps.effort.openai(level));
         }
         if reasoner {
             r["summary"] = json!("auto");
@@ -725,6 +677,8 @@ mod tests {
         let off = anthropic_body(&cfg("anthropic", "claude-opus-5-5", "off"), &history(), None);
         assert!(off.get("thinking").is_none());
         assert_eq!(off["output_config"]["effort"], "low");
+        let older = anthropic_body(&cfg("anthropic", "claude-sonnet-4-6", "xhigh"), &history(), None);
+        assert_eq!(older["output_config"]["effort"], "high", "4.6 predates xhigh");
     }
 
     fn run_anthropic(events: &[Value], c: &Config) -> (Streamed, String) {
@@ -855,15 +809,11 @@ mod tests {
         // A non-reasoning model is never sent the include (it 400s).
         let plain = responses_body(&cfg("openai", "gpt-4o-mini", "auto"), &history(), None);
         assert!(plain.get("include").is_none() && plain.get("reasoning").is_none());
-        assert_eq!(responses_effort("gpt-5", "off"), "minimal");
-        assert_eq!(responses_effort("o3", "off"), "low");
-        assert_eq!(responses_effort("gpt-5.2", "max"), "xhigh");
-        assert_eq!(responses_effort("gpt-5.1", "xhigh"), "high");
-        assert_eq!(responses_effort("gpt-5.1-codex-max", "max"), "xhigh");
-        assert_eq!(anthropic_effort("claude-opus-5-5", "xhigh"), "xhigh");
-        assert_eq!(anthropic_effort("claude-sonnet-4-6", "xhigh"), "high");
-        assert_eq!(anthropic_effort("claude-sonnet-4-6", "max"), "max");
-        assert_eq!(anthropic_effort("claude-opus-4-5", "max"), "high");
+        // Effort per model family: see config's model_caps tests.
+        let o3 = responses_body(&cfg("openai", "o3", "off"), &history(), None);
+        assert_eq!(o3["reasoning"]["effort"], "low");
+        let max = responses_body(&cfg("openai", "gpt-5.1", "max"), &history(), None);
+        assert_eq!(max["reasoning"]["effort"], "high", "gpt-5.1 has no xhigh");
     }
 
     #[test]

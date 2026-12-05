@@ -2,7 +2,7 @@
 //! sampling-loop detection.
 
 use super::payload::{cache_key, chat_native, messages_payload, reasoning_fields};
-use super::{post_json, takes_images, AccumCall, Message, Streamed, Usage};
+use super::{post_json, AccumCall, Message, Streamed, Usage};
 use crate::config::{ApiKind, Config};
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
@@ -193,9 +193,11 @@ fn sse_lines(
     Ok(())
 }
 
-/// One streaming completion over the configured protocol. Calls
-/// `on_content`/`on_reasoning` as deltas arrive. `tools` None omits the tool
-/// schema (internal calls like context compaction).
+/// One streaming completion over the configured protocol, of `messages` as
+/// `http::prepare` shaped them for the model (images already dropped for one
+/// that can't see them). Calls `on_content`/`on_reasoning` as deltas arrive.
+/// `tools` None omits the tool schema (internal calls like context
+/// compaction).
 pub(super) fn chat_stream(
     http: &ureq::Agent,
     cfg: &Config,
@@ -205,13 +207,6 @@ pub(super) fn chat_stream(
     on_content: impl FnMut(&str),
     on_reasoning: impl FnMut(&str),
 ) -> Result<Streamed> {
-    let stripped: Vec<Message>;
-    let messages = if !takes_images(cfg) && messages.iter().any(|m| !m.images.is_empty()) {
-        stripped = messages.iter().cloned().map(|mut m| { m.images.clear(); m }).collect();
-        &stripped[..]
-    } else {
-        messages
-    };
     match cfg.api_kind() {
         ApiKind::Chat => chat_completions(http, cfg, messages, tools, cancel, on_content, on_reasoning),
         ApiKind::Messages => crate::native::anthropic_stream(http, cfg, messages, tools, cancel, on_content, on_reasoning),
@@ -230,9 +225,24 @@ fn chat_completions(
     mut on_reasoning: impl FnMut(&str),
 ) -> Result<Streamed> {
     let url = format!("{}/chat/completions", cfg.endpoint_base().trim_end_matches('/'));
+    let body = chat_body(cfg, messages, tools);
+    let resp = post_json(http, cfg, &url, &body)?;
+    let mut acc = ChatAcc::default();
+    for_each_sse(resp, cancel, |data| acc.on_data(data, &mut on_content, &mut on_reasoning))?;
+    // Like the native parsers: a stream cut off mid-reply (no `[DONE]` and no
+    // finish_reason) is an error the retry loop re-requests, not a reply.
+    if !acc.complete() && !cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("network error: the response stream ended before it completed"));
+    }
+    Ok(acc.finish(cfg))
+}
+
+/// The chat/completions request body, with the provider's quirks from its
+/// spec row: default temperature, reasoning dialect, prompt cache key.
+fn chat_body(cfg: &Config, messages: &[Message], tools: Option<&serde_json::Value>) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": cfg.model,
-        "messages": messages_payload(messages, cfg.supports_images(), &cfg.model),
+        "messages": messages_payload(messages, &cfg.model),
         "stream": true,
         "stream_options": {"include_usage": true},
     });
@@ -246,18 +256,10 @@ fn chat_completions(
     for (k, v) in reasoning_fields(cfg) {
         body[k] = v;
     }
-    if cfg.provider == "openai" {
+    if crate::config::spec(&cfg.provider).cache_key {
         body["prompt_cache_key"] = serde_json::json!(cache_key(messages));
     }
-    let resp = post_json(http, cfg, &url, &body)?;
-    let mut acc = ChatAcc::default();
-    for_each_sse(resp, cancel, |data| acc.on_data(data, &mut on_content, &mut on_reasoning))?;
-    // Like the native parsers: a stream cut off mid-reply (no `[DONE]` and no
-    // finish_reason) is an error the retry loop re-requests, not a reply.
-    if !acc.complete() && !cancel.load(Ordering::Relaxed) {
-        return Err(anyhow!("network error: the response stream ended before it completed"));
-    }
-    Ok(acc.finish(cfg))
+    body
 }
 
 /// Folds a chat/completions chunk stream into the reply, its tool calls and
@@ -429,6 +431,33 @@ mod tests {
         // A cancelled turn reads nothing.
         let cancelled = AtomicBool::new(true);
         sse_lines(stream.as_bytes(), 64, &cancelled, |_| panic!("read after cancel")).unwrap();
+    }
+
+    /// Each preset's chat/completions quirks, as its spec row declares them:
+    /// only DeepSeek gets a default temperature, only OpenAI a cache key.
+    #[test]
+    fn chat_body_follows_each_providers_row() {
+        let convo = [Message::system("sys"), Message::user("hi")];
+        let body = |provider: &str| {
+            let c = Config { provider: provider.into(), model: "m".into(), ..Config::default() };
+            chat_body(&c, &convo, None)
+        };
+        for s in crate::config::SPECS.iter().map(|s| s.name).chain(["splash"]) {
+            let b = body(s);
+            assert_eq!(b.get("temperature").is_some(), s == "deepseek", "{s}: {b}");
+            assert_eq!(b.get("prompt_cache_key").is_some(), s == "openai", "{s}: {b}");
+            assert!(b.get("tools").is_none() && b.get("reasoning_effort").is_none(), "{s}: auto, no tools: {b}");
+            assert_eq!(b["stream_options"]["include_usage"], true);
+        }
+        assert_eq!(body("deepseek")["temperature"], 0.2);
+        // A configured temperature wins everywhere, DeepSeek included.
+        let c = Config { temperature: Some(0.7), ..Config::default() };
+        assert_eq!(chat_body(&c, &convo, None)["temperature"], 0.7);
+        let tools = serde_json::json!([]);
+        let c = Config { provider: "splash".into(), reasoning: "off".into(), ..Config::default() };
+        let b = chat_body(&c, &convo, Some(&tools));
+        assert_eq!(b["tool_choice"], "auto");
+        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use super::*;
 use super::patch::PatchEffects;
+use super::providers::known_context_window;
 
 #[test]
 fn server_addresses_reject_mistakes_before_saving_credentials() {
@@ -233,12 +234,62 @@ fn a_custom_provider_without_a_list_keeps_its_cost_hidden() {
 fn deepseek_flash_takes_images_but_pro_does_not() {
     let mut c = Config::default();
     assert_eq!(c.model, "deepseek-flash");
-    assert!(c.supports_images());
+    assert!(c.caps().images);
     c.model = "deepseek-v4-pro".into();
-    assert!(!c.supports_images());
+    assert!(!c.caps().images);
     c.provider = "zai".into();
     c.model = "glm-5.2".into();
-    assert!(!c.supports_images());
+    assert!(!c.caps().images);
+    // The rule belongs to the provider: a "flash" model elsewhere doesn't
+    // need the tag, and a gateway's DeepSeek Pro isn't presumed text-only.
+    assert!(model_caps("google", "gemini-2.5-flash").images);
+    assert!(model_caps("openrouter", "deepseek/deepseek-v4-pro").images);
+}
+
+/// Model families, one table: what each name implies for the effort dials
+/// and encrypted reasoning, gateway prefixes and case included.
+#[test]
+fn model_caps_per_family() {
+    let caps = |m: &str| model_caps("openai", m);
+    // OpenAI reasoners and their floors.
+    for (m, reasoner, off, top) in [
+        ("o3", true, "low", "high"),
+        ("o4-mini", true, "low", "high"),
+        ("gpt-5", true, "minimal", "high"),
+        ("gpt-5-mini", true, "minimal", "high"),
+        ("gpt-5.1", true, "none", "high"),
+        ("gpt-5.2", true, "none", "xhigh"),
+        ("gpt-5.10-codex", true, "none", "xhigh"),
+        ("gpt-5.1-codex-max", true, "none", "xhigh"),
+        ("codex-mini-latest", true, "none", "high"),
+        ("gpt-oss-120b", true, "none", "high"),
+        ("gpt-4o-mini", false, "none", "high"),
+        // A gateway prefix or capitals don't change the family.
+        ("openai/o3", true, "low", "high"),
+        ("openai/gpt-5.2", true, "none", "xhigh"),
+        ("openai/gpt-5", true, "minimal", "high"),
+        ("GPT-5", true, "minimal", "high"),
+    ] {
+        let c = caps(m);
+        assert_eq!(c.openai_reasoner, reasoner, "{m}");
+        assert_eq!((c.effort.openai("off"), c.effort.openai("max"), c.effort.openai("xhigh")), (off, top, top), "{m}");
+        assert_eq!(c.effort.openai("medium"), "medium", "{m}");
+    }
+    // Claude: xhigh from Opus 4.7 on; Opus 4.5 tops out at high.
+    for (m, xhigh, max) in [
+        ("claude-opus-5-5", "xhigh", "max"),
+        ("anthropic/claude-sonnet-5.5", "xhigh", "max"),
+        ("claude-sonnet-4-6", "high", "max"),
+        ("claude-opus-4-6", "high", "max"),
+        ("claude-opus-4-5", "high", "high"),
+    ] {
+        let e = model_caps("anthropic", m).effort;
+        assert_eq!((e.claude("xhigh"), e.claude("max"), e.claude("low")), (xhigh, max, "low"), "{m}");
+    }
+    // The context window rides along from the table.
+    assert_eq!(model_caps("deepseek", "deepseek-flash").context_window, 1_000_000);
+    assert_eq!(model_caps("zai", "glm-4-flash").context_window, 128_000);
+    assert_eq!(model_caps("anthropic", "claude-haiku-4-5").context_window, 200_000);
 }
 
 #[test]
@@ -427,6 +478,52 @@ fn env_keys_are_provider_scoped() {
     }
     // Unknown/custom providers get only the explicit override.
     assert_eq!(key_env_vars("my-llm-box"), &["HAIKUCODE_API_KEY"]);
+}
+
+/// The spec table is the one place a preset is declared, so every row must be
+/// complete: a key prompt, a price list, a sign-in it can actually run.
+#[test]
+fn every_preset_row_is_complete() {
+    let mut names = std::collections::HashSet::new();
+    for s in SPECS {
+        assert!(names.insert(s.name), "{} is declared twice", s.name);
+        assert!(s.base_url.starts_with("https://") && !s.default_model.is_empty(), "{}", s.name);
+        assert!(s.key_env.len() >= 2 && s.key_env[0] == "HAIKUCODE_API_KEY", "{}: its own key var after the override", s.name);
+        assert!(s.key_url.is_some(), "{}: the key prompt says where to get one", s.name);
+        let p = s.prices.unwrap_or_else(|| panic!("{} has no built-in prices", s.name));
+        assert!(p.input > 0.0 && p.output > 0.0 && p.cached >= 0.0, "{}", s.name);
+        assert!(s.sub.is_none() || s.no_sub_reason.is_none(), "{}: a sign-in and a reason it has none", s.name);
+        if let Some(plan) = s.plan {
+            assert!(plan.url.starts_with("https://"), "{}", s.name);
+            assert_ne!(key_url(s.name, true), key_url(s.name, false), "{}: the plan's key comes from its own page", s.name);
+        }
+    }
+    // Config::default and the picker view both come from the table.
+    let d = Config::default();
+    assert_eq!((d.provider.as_str(), d.base_url.as_str(), d.model.as_str()), PROVIDERS[0]);
+    assert_eq!(PROVIDERS.len(), SPECS.len());
+    // A custom server: nothing known about it but the universal override.
+    let c = spec("my-llm-box");
+    assert!(c.prices.is_none() && c.sub.is_none() && c.plan.is_none() && !c.legacy_thinking);
+    assert_eq!(c.api, ApiKind::Chat);
+}
+
+/// Every subscription row can run a sign-in: its OAuth registration builds,
+/// and the label the UI shows is the row's own.
+#[test]
+fn every_subscription_provider_has_oauth_config() {
+    let subs: Vec<&str> = SPECS.iter().filter(|s| s.sub.is_some()).map(|s| s.name).collect();
+    assert_eq!(subs, ["openai"]);
+    for s in SPECS {
+        let oauth = crate::auth::provider(s.name);
+        assert_eq!(oauth.is_some(), s.sub.is_some(), "{}", s.name);
+        assert_eq!(auth_methods(s.name).contains(&AuthMethod::Sub), s.sub.is_some(), "{}", s.name);
+        let (Some(o), Some(sub)) = (oauth, s.sub) else { continue };
+        assert!(!o.client_id.is_empty() && o.auth_url.starts_with("https://") && o.token_url.starts_with("https://"));
+        assert_eq!(o.label, sub.label);
+        assert_eq!(crate::auth::sub_label(s.name), sub.label);
+    }
+    assert!(crate::auth::provider("my-llm-box").is_none());
 }
 
 /// `"context_window": 0` used to pin 0, read as 1 token, so every turn

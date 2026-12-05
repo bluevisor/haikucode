@@ -215,10 +215,7 @@ pub fn method_long(provider: &str, m: AuthMethod, cfg: &Config) -> String {
         AuthMethod::Sub if cfg.signed_in(provider) => {
             format!("{} subscription — signed in", crate::auth::sub_label(provider))
         }
-        AuthMethod::Sub => match provider {
-            "openai" => "ChatGPT subscription (Plus / Pro / Business) — sign in in your browser".into(),
-            _ => "subscription — sign in in your browser".into(),
-        },
+        AuthMethod::Sub => format!("{} — sign in in your browser", crate::auth::sub_offer(provider)),
         AuthMethod::Plan => match saved_key {
             Some(t) if cfg.auth_for(provider) == AuthMethod::Plan => {
                 format!("{} — saved key …{t}", coding_plan_label(provider))
