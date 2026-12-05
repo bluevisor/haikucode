@@ -63,6 +63,7 @@ impl Config {
                 self.custom_providers.retain(|c| &c.name != name);
                 self.api_keys.remove(name);
                 self.oauth.remove(name);
+                self.forget_kept("oauth", name);
                 self.auth_modes.remove(name);
             }
             ConfigPatch::ProviderAuth { provider, mode } => {
@@ -79,6 +80,7 @@ impl Config {
             }
             ConfigPatch::SignOut(provider) => {
                 self.oauth.remove(provider);
+                self.forget_kept("oauth", provider);
                 if self.auth_for(provider) == AuthMethod::Sub {
                     self.auth_modes.remove(provider);
                 }

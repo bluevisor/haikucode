@@ -12,23 +12,53 @@ fn a_malformed_mcp_entry_is_skipped_but_survives_a_rewrite() {
             "bad": {"cmd": "typo"}
         }
     });
-    // Mirror load_disk's per-entry logic on the parsed value.
-    let m = &v["mcp_servers"];
-    let mut broken = false;
-    for (k, val) in m.as_object().unwrap() {
-        match McpServerConfig::parse(val) {
-            Some(c) => {
-                cfg.mcp_servers.insert(k.clone(), c);
-            }
-            None => broken = true,
-        }
-    }
-    if broken {
-        cfg.extra.insert("mcp_servers".into(), m.clone());
-    }
+    cfg.absorb_disk(&v);
     assert_eq!(cfg.mcp_servers.len(), 1, "the good server still loads");
     let out = cfg.to_disk_json();
-    assert_eq!(out["mcp_servers"], v["mcp_servers"], "the raw block round-trips verbatim");
+    assert_eq!(out["mcp_servers"], v["mcp_servers"], "the raw entry round-trips verbatim");
+}
+
+/// One broken entry used to send the whole raw section to `extra`, which
+/// was written last and so overwrote every typed change to that section: a
+/// refreshed sign-in token or a price-currency change was silently lost.
+/// Only the broken entry is kept raw now; typed entries are written over it.
+#[test]
+fn typed_updates_win_over_a_section_with_a_malformed_entry() {
+    let v = serde_json::json!({
+        "provider": "deepseek",
+        "oauth": {
+            "openai": {"access_token": "old", "refresh_token": "r", "expires_at": 1},
+            "broken": {"refresh_token": 5}
+        },
+        "prices": {
+            "deepseek": {"price_in": 1.0, "price_out": 2.0},
+            "box": "not a list"
+        },
+        "models": {"m": {"temperature": 0.5}, "bad": {"temperature": "hot"}}
+    });
+    let mut c = Config::default();
+    c.absorb_disk(&v);
+    c.apply_patch(&ConfigPatch::SignedIn {
+        provider: "openai".into(),
+        token: OAuthToken { access_token: "new".into(), ..Default::default() },
+    });
+    c.apply_patch(&ConfigPatch::PriceCurrency("CNY".into()));
+    let out = c.to_disk_json();
+    assert_eq!(out["oauth"]["openai"]["access_token"], "new", "{out}");
+    assert_eq!(out["oauth"]["broken"], v["oauth"]["broken"], "the broken entry is kept as it was");
+    assert_eq!(out["prices"]["deepseek"]["price_currency"], "CNY");
+    assert_eq!(out["prices"]["box"], "not a list");
+    assert_eq!(out["models"]["bad"], v["models"]["bad"]);
+    assert_eq!(out["models"]["m"]["temperature"], 0.5);
+    // Signing out of a provider whose entry was broken forgets the raw copy too.
+    c.apply_patch(&ConfigPatch::SignOut("broken".into()));
+    assert!(c.to_disk_json()["oauth"].get("broken").is_none());
+    // A section that isn't an object is kept until something real replaces it.
+    let mut c = Config::default();
+    c.absorb_disk(&serde_json::json!({"oauth": "garbage"}));
+    assert_eq!(c.to_disk_json()["oauth"], "garbage");
+    c.apply_patch(&ConfigPatch::SignedIn { provider: "openai".into(), token: OAuthToken { access_token: "t".into(), ..Default::default() } });
+    assert_eq!(c.to_disk_json()["oauth"]["openai"]["access_token"], "t");
 }
 
 #[cfg(unix)]

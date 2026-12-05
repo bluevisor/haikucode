@@ -27,29 +27,11 @@ impl Config {
                 }
             }
         }
-        // Subscription-login tokens (one per provider).
-        // One malformed entry must not take its siblings with it: parse
-        // entry by entry, and keep the raw block in `extra` so a later
-        // model/theme rewrite preserves the broken entry verbatim
-        // instead of dropping the whole map from disk.
-        if let Some(m) = v.get("oauth") {
-            let mut broken = false;
-            if let Some(obj) = m.as_object() {
-                for (k, val) in obj {
-                    match serde_json::from_value::<OAuthToken>(val.clone()) {
-                        Ok(t) => {
-                            cfg.oauth.insert(k.clone(), t);
-                        }
-                        Err(_) => broken = true,
-                    }
-                }
-            } else {
-                broken = true;
-            }
-            if broken {
-                cfg.extra.insert("oauth".into(), m.clone());
-            }
-        }
+        // Subscription-login tokens (one per provider). One malformed entry
+        // must not take its siblings with it: see `absorb_section`.
+        cfg.absorb_section(v, "oauth", |val| serde_json::from_value::<OAuthToken>(val.clone()).ok(), |c, k, t| {
+            c.oauth.insert(k, t);
+        });
         // Legacy single api_key field — use as fallback for the current
         // provider if no per-provider entry exists.
         if let Some(s) = v.get("api_key").and_then(|x| x.as_str()) {
@@ -68,24 +50,12 @@ impl Config {
             cfg.context_window_explicit = true;
         }
         // Per-model overrides; one malformed entry is skipped on its own.
-        if let Some(m) = v.get("models") {
-            match m.as_object() {
-                Some(obj) => {
-                    for (k, val) in obj {
-                        match serde_json::from_value::<ModelSettings>(val.clone()) {
-                            Ok(mut ms) => {
-                                ms.context_window = ms.context_window.filter(|n| *n > 0);
-                                if !ms.is_empty() {
-                                    cfg.models.insert(k.clone(), ms);
-                                }
-                            }
-                            Err(e) => eprintln!("config: models[{k:?}] is malformed ({e}) and was skipped"),
-                        }
-                    }
-                }
-                None => eprintln!("config: models is not an object and was ignored"),
+        cfg.absorb_section(v, "models", |val| serde_json::from_value::<ModelSettings>(val.clone()).ok(), |c, k, mut ms| {
+            ms.context_window = ms.context_window.filter(|n| *n > 0);
+            if !ms.is_empty() {
+                c.models.insert(k, ms);
             }
-        }
+        });
         // Legacy (pre-`models`): a bare per-model context-window map.
         if let Some(obj) = v.get("model_context_windows").and_then(|m| m.as_object()) {
             for (k, val) in obj {
@@ -109,27 +79,9 @@ impl Config {
             .and_then(|x| x.as_str())
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty());
-        if let Some(m) = v.get("mcp_servers") {
-            let mut broken = false;
-            if let Some(obj) = m.as_object() {
-                for (k, val) in obj {
-                    match McpServerConfig::parse(val) {
-                        Some(c) => {
-                            cfg.mcp_servers.insert(k.clone(), c);
-                        }
-                        None => {
-                            eprintln!("config: mcp_servers.{k} is malformed and was skipped");
-                            broken = true;
-                        }
-                    }
-                }
-            } else {
-                broken = true;
-            }
-            if broken {
-                cfg.extra.insert("mcp_servers".into(), m.clone());
-            }
-        }
+        cfg.absorb_section(v, "mcp_servers", McpServerConfig::parse, |c, k, m| {
+            c.mcp_servers.insert(k, m);
+        });
         if let Some(b) = v.get("update_check").and_then(|x| x.as_bool()) {
             cfg.update_check = b;
         }
@@ -187,26 +139,9 @@ impl Config {
             cfg.apis.entry(provider).or_insert_with(|| a.to_string());
         }
         // Per-provider price lists (the cost counter follows the provider).
-        // One malformed entry must not take its siblings with it; the raw
-        // block goes to `extra` so a rewrite keeps it verbatim.
-        if let Some(m) = v.get("prices") {
-            let mut broken = false;
-            if let Some(obj) = m.as_object() {
-                for (k, val) in obj {
-                    match serde_json::from_value::<PriceList>(val.clone()) {
-                        Ok(p) => {
-                            cfg.prices.insert(k.clone(), p);
-                        }
-                        Err(_) => broken = true,
-                    }
-                }
-            } else {
-                broken = true;
-            }
-            if broken {
-                cfg.extra.insert("prices".into(), m.clone());
-            }
-        }
+        cfg.absorb_section(v, "prices", |val| serde_json::from_value::<PriceList>(val.clone()).ok(), |c, k, p| {
+            c.prices.insert(k, p);
+        });
         if let Some(obj) = v.get("presets").and_then(|x| x.as_object()) {
             for (k, val) in obj {
                 if !is_builtin_provider(k) {
@@ -268,6 +203,78 @@ impl Config {
             if let Some(x) = v.get(key) {
                 cfg.extra.insert(key.to_string(), x.clone());
             }
+        }
+    }
+
+    /// Read one keyed section (`oauth`, `prices`, `mcp_servers`, `models`)
+    /// entry by entry: each entry that parses goes through `put`; one that
+    /// doesn't is kept raw in `kept[section]` and written back as it was
+    /// (see `merged_section`), so a typo can neither take its siblings with it
+    /// nor be lost on the next save. A section that isn't an object at all is
+    /// kept raw whole. Only `mcp_servers` and `models` say so on stderr, as
+    /// they always have: the loader also runs on every save, under the TUI.
+    fn absorb_section<T>(
+        &mut self,
+        v: &serde_json::Value,
+        section: &str,
+        parse: impl Fn(&serde_json::Value) -> Option<T>,
+        put: impl Fn(&mut Config, String, T),
+    ) {
+        let Some(m) = v.get(section) else { return };
+        let warn = matches!(section, "mcp_servers" | "models");
+        let Some(obj) = m.as_object() else {
+            if warn {
+                eprintln!("config: {section} is not an object and was ignored");
+            }
+            self.kept.insert(section.to_string(), m.clone());
+            return;
+        };
+        let mut bad = serde_json::Map::new();
+        for (k, val) in obj {
+            match parse(val) {
+                Some(t) => put(self, k.clone(), t),
+                None => {
+                    if warn {
+                        eprintln!("config: {section}.{k} is malformed and was skipped");
+                    }
+                    bad.insert(k.clone(), val.clone());
+                }
+            }
+        }
+        if !bad.is_empty() {
+            self.kept.insert(section.to_string(), serde_json::Value::Object(bad));
+        }
+    }
+
+    /// Forget a malformed entry kept from the file (its provider was removed
+    /// or signed out, so the raw copy must not come back on the next save).
+    pub(super) fn forget_kept(&mut self, section: &str, key: &str) {
+        if let Some(serde_json::Value::Object(bad)) = self.kept.get_mut(section) {
+            bad.remove(key);
+            if bad.is_empty() {
+                self.kept.remove(section);
+            }
+        }
+    }
+
+    /// One keyed section as written: the malformed entries kept from the file,
+    /// with every typed entry on top (a typed entry replaces a malformed one
+    /// of the same name — a fresh sign-in over a broken token). `None` when
+    /// there's nothing to write.
+    fn merged_section(&self, section: &str, typed: serde_json::Value) -> Option<serde_json::Value> {
+        let typed = match typed {
+            serde_json::Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        match self.kept.get(section) {
+            Some(serde_json::Value::Object(bad)) => {
+                let mut out = bad.clone();
+                out.extend(typed);
+                Some(serde_json::Value::Object(out))
+            }
+            // Not an object in the file: keep it until there's something real to write.
+            Some(raw) if typed.is_empty() => Some(raw.clone()),
+            _ => (!typed.is_empty()).then_some(serde_json::Value::Object(typed)),
         }
     }
 
@@ -352,13 +359,13 @@ impl Config {
             }
         }
         // Subscription-login tokens, when any provider has been logged in.
-        if !on_disk.oauth.is_empty() {
-            json["oauth"] = serde_json::to_value(&on_disk.oauth).unwrap_or_default();
+        if let Some(m) = on_disk.merged_section("oauth", serde_json::to_value(&on_disk.oauth).unwrap_or_default()) {
+            json["oauth"] = m;
         }
         // Preserve user customizations across model/theme rewrites; only
         // non-default values are written, keeping the common file minimal.
-        if !on_disk.mcp_servers.is_empty() {
-            json["mcp_servers"] = serde_json::to_value(&on_disk.mcp_servers).unwrap_or_default();
+        if let Some(m) = on_disk.merged_section("mcp_servers", serde_json::to_value(&on_disk.mcp_servers).unwrap_or_default()) {
+            json["mcp_servers"] = m;
         }
         if !on_disk.update_check {
             json["update_check"] = serde_json::json!(false);
@@ -378,8 +385,8 @@ impl Config {
             json["context_window"] = serde_json::json!(on_disk.context_window);
         }
         let models: BTreeMap<&String, &ModelSettings> = on_disk.models.iter().filter(|(_, m)| !m.is_empty()).collect();
-        if !models.is_empty() {
-            json["models"] = serde_json::to_value(&models).unwrap_or_default();
+        if let Some(m) = on_disk.merged_section("models", serde_json::to_value(&models).unwrap_or_default()) {
+            json["models"] = m;
         }
         // The legacy top-level price fields, for older haikucode versions that
         // read only these: the active provider's user-set list, never the
@@ -394,8 +401,8 @@ impl Config {
                 json["price_cached_in"] = serde_json::json!(c);
             }
         }
-        if !on_disk.prices.is_empty() {
-            json["prices"] = serde_json::to_value(&on_disk.prices).unwrap_or_default();
+        if let Some(m) = on_disk.merged_section("prices", serde_json::to_value(&on_disk.prices).unwrap_or_default()) {
+            json["prices"] = m;
         }
         if on_disk.permission != default_permission() {
             json["permission"] = serde_json::json!(on_disk.permission);

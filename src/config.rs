@@ -221,6 +221,12 @@ pub struct Config {
     /// carried through verbatim so a model/theme rewrite can't drop them.
     #[serde(skip)]
     pub extra: BTreeMap<String, serde_json::Value>,
+    /// Malformed entries of the keyed sections (`oauth`, `prices`,
+    /// `mcp_servers`, `models`), by section, exactly as the file had them:
+    /// not used, but written back under the typed entries so a typo isn't
+    /// lost (see `absorb_section`).
+    #[serde(skip)]
+    pub kept: BTreeMap<String, serde_json::Value>,
 }
 
 /// A user-added provider: a name, an OpenAI-compatible base URL and the model
@@ -408,6 +414,7 @@ impl Default for Config {
             presets: BTreeMap::new(),
             prices: BTreeMap::new(),
             extra: BTreeMap::new(),
+            kept: BTreeMap::new(),
         }
     }
 }
