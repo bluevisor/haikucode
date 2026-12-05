@@ -80,14 +80,17 @@ pub struct McpOAuthConfig {
 }
 
 /// A subscription-login token set for one provider (see auth.rs). Persisted to
-/// config.json (0600) under `oauth`. `expires_at` is unix seconds; 0 = unknown.
+/// config.json (0600) under `oauth`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct OAuthToken {
     pub access_token: String,
     #[serde(default)]
     pub refresh_token: String,
-    #[serde(default)]
-    pub expires_at: u64,
+    /// When the access token lapses (unix seconds); `None` when the provider
+    /// didn't say. Files store unknown as an absent key, and older ones as 0,
+    /// which reads back as `None`.
+    #[serde(default, deserialize_with = "zero_is_none", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     /// Provider-specific routing hint (e.g. ChatGPT account id). Optional.
     #[serde(default)]
     pub account_id: String,
@@ -99,8 +102,13 @@ impl OAuthToken {
         if self.access_token.is_empty() {
             return true;
         }
-        self.expires_at != 0 && now_unix() + 60 >= self.expires_at
+        self.expires_at.is_some_and(|t| now_unix() + 60 >= t)
     }
+}
+
+/// `expires_at` as written by older versions: 0 (or null) for unknown.
+fn zero_is_none<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
+    Ok(Option::<u64>::deserialize(d)?.filter(|t| *t != 0))
 }
 
 /// Current unix time in seconds (0 if the clock is before the epoch).

@@ -332,3 +332,18 @@ fn permission_and_reasoning_names_round_trip() {
     assert_eq!((out["permission"].as_str(), out["reasoning"].as_str()), (Some("yolo"), Some("medium")));
     assert!(Config::default().to_disk_json().get("permission").is_none());
 }
+
+/// A token whose lifetime is unknown is `None`, not a magic 0: older files'
+/// 0 reads back as unknown, unknown is written as an absent key (which those
+/// versions read as 0), and a known expiry round-trips.
+#[test]
+fn an_unknown_token_expiry_is_none_and_stays_readable() {
+    let t: OAuthToken = serde_json::from_value(serde_json::json!({"access_token": "a", "expires_at": 0})).unwrap();
+    assert_eq!(t.expires_at, None);
+    assert!(!t.needs_refresh(), "no known expiry, no refresh");
+    assert!(serde_json::to_value(&t).unwrap().get("expires_at").is_none());
+    let t: OAuthToken = serde_json::from_value(serde_json::json!({"access_token": "a", "expires_at": 1})).unwrap();
+    assert_eq!(t.expires_at, Some(1));
+    assert!(t.needs_refresh(), "long expired");
+    assert_eq!(serde_json::to_value(&t).unwrap()["expires_at"], 1);
+}

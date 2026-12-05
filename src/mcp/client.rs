@@ -469,7 +469,7 @@ impl Mcp {
         let token = Token {
             access_token: t.access_token,
             refresh_token: t.refresh_token,
-            expires_at: t.expires_at,
+            expires_at: t.expires_at.unwrap_or(0),
             client_id,
             client_secret,
             token_endpoint: plan.token,
@@ -531,14 +531,14 @@ impl Mcp {
         let old = crate::config::OAuthToken {
             access_token: t.access_token.clone(),
             refresh_token: t.refresh_token.clone(),
-            expires_at: t.expires_at,
+            expires_at: (t.expires_at != 0).then_some(t.expires_at),
             account_id: String::new(),
         };
         let fresh = crate::auth::refresh(&p, &old).ok()?;
         let updated = Token {
             access_token: fresh.access_token.clone(),
             refresh_token: fresh.refresh_token,
-            expires_at: fresh.expires_at,
+            expires_at: fresh.expires_at.unwrap_or(0),
             ..t
         };
         all.insert(url.to_string(), updated);
