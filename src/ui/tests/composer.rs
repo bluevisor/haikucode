@@ -76,30 +76,25 @@ fn arrows_recall_history_and_ctrl_arrows_roll_the_transcript() {
     // Ctrl+Up/Down move the view instead.
     app.on_key(ctrl(KeyCode::Up), &h);
     assert_eq!(app.scroll, 37, "Ctrl+Up rolls the output back a step");
-    assert!(!app.follow, "scrolling up pins the view");
-    assert!(app.scrolled_up, "the more-below hint shows");
+    assert_eq!(app.view, View::Pinned { new_below: false }, "scrolling up pins the view and shows the more-below hint");
     assert_eq!(app.input, "", "Ctrl+Up must not type history into the composer");
 
     app.on_key(ctrl(KeyCode::Down), &h);
     assert_eq!(app.scroll, 40);
-    assert!(app.follow, "returning to the live end resumes following");
-    assert!(!app.scrolled_up);
+    assert_eq!(app.view, View::Follow, "returning to the live end resumes following");
 
     app.on_key(ctrl(KeyCode::Up), &h);
-    assert!(app.scrolled_up);
-    assert!(!app.new_below, "a manual scroll-up has nothing new below");
+    assert_eq!(app.view, View::Pinned { new_below: false }, "a manual scroll-up has nothing new below");
 
     // New output while pinned flags the hint as "new" and leaves the
     // user's reading position alone.
     app.handle_event(UiEvent::Token("streaming".into()), &h);
     app.handle_event(UiEvent::AssistantCommit, &h);
-    assert!(app.new_below, "arriving output is flagged as new");
-    assert!(!app.follow, "...without yanking the view to the bottom");
+    assert_eq!(app.view, View::Pinned { new_below: true }, "arriving output is flagged as new, without yanking the view to the bottom");
     assert_eq!(app.scroll, 37, "the reading position is preserved");
 
     app.on_key(ctrl(KeyCode::Down), &h);
-    assert!(app.follow);
-    assert!(!app.scrolled_up && !app.new_below, "hint clears at the end");
+    assert_eq!(app.view, View::Follow, "hint clears at the end");
 }
 
 #[test]
@@ -109,22 +104,20 @@ fn scrolling_clamps_at_both_ends_and_never_pins_an_unscrollable_view() {
         app.on_key(ctrl(KeyCode::Down), &h);
     }
     assert_eq!(app.scroll, 40, "clamped at the live end");
-    assert!(app.follow);
+    assert_eq!(app.view, View::Follow);
 
     for _ in 0..30 {
         app.on_key(ctrl(KeyCode::Up), &h);
     }
     assert_eq!(app.scroll, 0, "clamped at the top");
-    assert!(!app.follow);
+    assert_ne!(app.view, View::Follow);
 
     // Short transcript: nothing above the fold, so Up is a no-op and we
     // don't tease a scroll that can't happen.
     app.max_top = 0;
-    app.follow = true;
-    app.scrolled_up = false;
-    app.new_below = false;
+    app.view = View::Follow;
     app.on_key(ctrl(KeyCode::Up), &h);
-    assert_eq!((app.scroll, app.follow, app.scrolled_up), (0, true, false));
+    assert_eq!((app.scroll, app.view), (0, View::Follow));
 }
 
 #[test]
@@ -134,7 +127,7 @@ fn page_keys_move_a_full_screenful() {
     assert_eq!(app.scroll, 30, "PgUp moves one viewport (view_h = 10)");
     app.on_key(key(KeyCode::PageDown), &h);
     assert_eq!(app.scroll, 40);
-    assert!(app.follow);
+    assert_eq!(app.view, View::Follow);
 }
 
 #[test]
@@ -142,15 +135,13 @@ fn sending_a_message_snaps_back_to_the_live_end() {
     let (mut app, h) = scrollable_app();
     app.on_key(ctrl(KeyCode::Up), &h);
     app.on_key(ctrl(KeyCode::Up), &h);
-    assert!(!app.follow);
+    assert_ne!(app.view, View::Follow);
 
     for c in "hello".chars() {
         app.on_key(key(KeyCode::Char(c)), &h);
     }
     app.on_key(key(KeyCode::Enter), &h);
-    assert!(app.follow, "Enter returns to the live end for the reply");
-    assert!(!app.scrolled_up, "and drops the new-output hint");
-    assert!(!app.new_below);
+    assert_eq!(app.view, View::Follow, "Enter returns to the live end for the reply, dropping the hint");
 }
 
 #[test]
@@ -159,7 +150,7 @@ fn scrolling_works_while_the_agent_is_busy() {
     app.mode = Mode::Busy;
     app.on_key(ctrl(KeyCode::Up), &h);
     assert_eq!(app.scroll, 37, "queued-input mode scrolls too");
-    assert!(!app.follow);
+    assert_ne!(app.view, View::Follow);
     assert!(matches!(app.mode, Mode::Busy), "still busy, not interrupted");
 }
 

@@ -219,23 +219,22 @@ impl App {
     }
 
     /// Scroll the transcript by `n` lines (negative scrolls up). Scrolling up
-    /// pins the view (`follow = false`); coming back to the bottom resumes
-    /// following the live end.
+    /// pins the view; coming back to the bottom resumes following the live
+    /// end.
     pub(super) fn scroll_lines(&mut self, n: isize) {
         if n < 0 {
             // Nothing above the fold: don't pin or flash the "more below" hint.
             if self.max_top == 0 {
                 return;
             }
-            self.follow = false;
+            if self.view == View::Follow {
+                self.view = View::Pinned { new_below: false };
+            }
             self.scroll = self.scroll.saturating_sub(n.unsigned_abs());
-            self.scrolled_up = true;
         } else {
             self.scroll = (self.scroll + n as usize).min(self.max_top);
             if self.scroll >= self.max_top {
-                self.follow = true;
-                self.scrolled_up = false;
-                self.new_below = false;
+                self.view = View::Follow;
             }
         }
     }
@@ -251,8 +250,6 @@ impl App {
     /// the user sends or queues a message so the answer they're waiting for is
     /// on screen.
     pub(super) fn scroll_to_bottom(&mut self) {
-        self.follow = true;
-        self.scrolled_up = false;
-        self.new_below = false;
+        self.view = View::Follow;
     }
 }

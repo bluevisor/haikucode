@@ -360,7 +360,10 @@ impl App {
         let total = self.disp_cache.len() + live.len();
         self.view_h = inner.height as usize;
         self.max_top = total.saturating_sub(self.view_h);
-        let top = if self.follow { self.max_top } else { self.scroll.min(self.max_top) };
+        let top = match self.view {
+            View::Follow => self.max_top,
+            View::Pinned { .. } => self.scroll.min(self.max_top),
+        };
         self.scroll = top;
         let mut visible: Vec<Line> = Vec::with_capacity(self.view_h);
         for ln in self.disp_cache.iter().skip(top).take(self.view_h) {

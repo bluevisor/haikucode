@@ -170,13 +170,8 @@ pub struct App {
     wiz_input: String,
     wiz_cursor: usize,
     q_reply: Option<std::sync::mpsc::Sender<Option<String>>>,
-    follow: bool,
-    /// True while the view is pinned above the live end: shows the scroll
-    /// affordance in the status bar.
-    scrolled_up: bool,
-    /// Output arrived while the view was pinned, so the status bar hint can say
-    /// "↓ new" instead of the neutral "↓ end".
-    new_below: bool,
+    /// Following the live end, or pinned where the user scrolled to.
+    view: View,
     scroll: usize,
     max_top: usize,
     view_h: usize,
@@ -283,6 +278,18 @@ pub struct App {
     /// turns even while nothing else changes; checked at most once a second.
     clock_min: i32,
     clock_checked: Option<Instant>,
+}
+
+/// Where the transcript view sits. "Scrolled up" used to be its own flag
+/// beside `follow`, always its negation; one enum can't disagree with itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum View {
+    /// Glued to the live end: new output scrolls into view.
+    Follow,
+    /// Pinned above the live end (the status bar shows the way back down);
+    /// `new_below` once output arrived since, so the hint says "↓ new"
+    /// instead of the neutral "↓ end".
+    Pinned { new_below: bool },
 }
 
 /// Lines moved per arrow key / wheel notch. PgUp/PgDn move a full viewport.
@@ -408,9 +415,7 @@ impl App {
             wiz_input: String::new(),
             wiz_cursor: 0,
             q_reply: None,
-            follow: true,
-            scrolled_up: false,
-            new_below: false,
+            view: View::Follow,
             scroll: 0,
             max_top: 0,
             view_h: 0,
@@ -555,11 +560,9 @@ impl App {
             let excess = self.transcript.len() - MAX_TRANSCRIPT;
             self.transcript.drain(0..excess);
         }
-        if self.follow {
-            self.scroll = self.max_top;
-        } else {
-            self.scrolled_up = true;
-            self.new_below = true;
+        match &mut self.view {
+            View::Follow => self.scroll = self.max_top,
+            View::Pinned { new_below } => *new_below = true,
         }
     }
 

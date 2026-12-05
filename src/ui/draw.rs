@@ -512,17 +512,17 @@ impl App {
         // hints that the live end is below. Kept near the front of the line
         // (before the shift+tab hint and version) so a narrow terminal can't
         // clip it away.
-        let hint = if !self.scrolled_up {
-            None
-        } else if self.new_below {
-            Some(Span::styled(
+        let hint = match self.view {
+            View::Follow => None,
+            View::Pinned { new_below: true } => Some(Span::styled(
                 format!("  {down} new"),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
-            ))
-        } else {
-            Some(Span::styled(format!("  {down} end"), Style::default().fg(self.dim_text())))
+            )),
+            View::Pinned { new_below: false } => {
+                Some(Span::styled(format!("  {down} end"), Style::default().fg(self.dim_text())))
+            }
         };
         let mut spans = vec![
             Span::styled(format!("{glyph} "), Style::default().fg(color)),
