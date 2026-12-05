@@ -154,7 +154,7 @@ impl Worker {
         }
         let targets = policy_targets(name, args);
         let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
-        let decision = self.policy.check(name, &target_refs);
+        let decision = self.policy.check(name, &target_refs, &crate::policy::PathEnv::current());
         // MCP tools carry the server's read-only hint instead of a row; an
         // unknown tool errors out when run, but a deny rule still names it.
         let (effect, mcp_read_only) = match spec::find(name) {
@@ -455,14 +455,8 @@ impl Worker {
                 true
             }
             Ok(ApprovalResponse::Rule(rule)) => {
-                let path = crate::policy::persist_target();
-                match crate::policy::persist_rule(&path, "allow", &rule) {
-                    Ok(()) => {
-                        if let Some(r) = crate::policy::Rule::parse(&rule) {
-                            if !self.policy.allow.contains(&r) {
-                                self.policy.allow.push(r);
-                            }
-                        }
+                match self.policy.remember_allow(&rule) {
+                    Ok(path) => {
                         let _ = self.ui.send(UiEvent::Notice(format!(
                             "won't ask again for {rule} (saved to {})",
                             path.display()
@@ -654,7 +648,8 @@ mod tests {
         let denied = |name: &str, args: Value| {
             let t = policy_targets(name, &args);
             let refs: Vec<&str> = t.iter().map(String::as_str).collect();
-            matches!(p.check(name, &refs), crate::policy::Decision::Deny(_))
+            let env = crate::policy::PathEnv { cwd: "/w".into(), home: None };
+            matches!(p.check(name, &refs, &env), crate::policy::Decision::Deny(_))
         };
         assert!(denied("edit_file", json!({"file_path": "secrets/k", "old_string": "a", "new_string": "b"})));
         assert!(denied("multi_edit", json!({"path": "secrets/k", "edits": [{"old_text": "a", "new_text": "b"}]})));
