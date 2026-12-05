@@ -124,8 +124,8 @@ impl App {
                     Span::styled(hint, Style::default().fg(self.dim_text())),
                 ]));
                 let marker = if self.term.ascii { ">" } else { "▸" };
-                for (i, &row) in SETTING_ROWS.iter().enumerate() {
-                    let label = SETTING_LABELS[row];
+                for (i, &row) in SettingRow::ALL.iter().enumerate() {
+                    let label = row.label();
                     let sel = i == *cursor;
                     let lead = if sel { marker } else { " " };
                     let label_style = if sel {
@@ -138,7 +138,7 @@ impl App {
                     // to do nothing and a stray Enter saved an empty field.
                     let val = match edit {
                         Some(buf) if sel => {
-                            let shown = if row == 3 { "•".repeat(buf.chars().count()) } else { buf.clone() };
+                            let shown = if row == SettingRow::ApiKey { "•".repeat(buf.chars().count()) } else { buf.clone() };
                             format!("{shown}{}", if self.term.ascii { "_" } else { "▏" })
                         }
                         _ => self.setting_value(row),

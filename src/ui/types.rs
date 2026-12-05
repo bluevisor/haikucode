@@ -247,26 +247,65 @@ pub fn options_of(cmd: &str) -> impl Iterator<Item = (&'static str, &'static str
         .filter(move |(o, _)| o.strip_prefix(cmd).is_some_and(|r| r.starts_with(' ')))
 }
 
-/// Rows of the `/config` panel, in display order.
-pub const SETTING_LABELS: &[&str] = &[
-    "provider",
-    "base url",
-    "model",
-    "api key",
-    "sign in",
-    "reasoning",
-    "permissions",
-    "auto-commit",
-    "theme",
-    "context window",
-    "max tool calls",
-    "price currency",
-];
+/// A row of the `/config` panel. The panel's cursor is a position in
+/// `SettingRow::ALL`; everything about a row (label, value, what Enter does)
+/// matches on this, never on a bare row number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingRow {
+    Provider,
+    SignIn,
+    BaseUrl,
+    Model,
+    ApiKey,
+    Reasoning,
+    Permissions,
+    AutoCommit,
+    Theme,
+    ContextWindow,
+    MaxToolCalls,
+    PriceCurrency,
+}
 
-/// The `/config` rows shown, as indexes into `SETTING_LABELS` (the panel's
-/// cursor is a position in this list). Sign-in sits right under the provider
-/// it belongs to.
-pub const SETTING_ROWS: &[usize] = &[0, 4, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11];
+impl SettingRow {
+    /// The rows in display order. Sign-in sits right under the provider it
+    /// belongs to.
+    pub const ALL: [SettingRow; 12] = [
+        SettingRow::Provider,
+        SettingRow::SignIn,
+        SettingRow::BaseUrl,
+        SettingRow::Model,
+        SettingRow::ApiKey,
+        SettingRow::Reasoning,
+        SettingRow::Permissions,
+        SettingRow::AutoCommit,
+        SettingRow::Theme,
+        SettingRow::ContextWindow,
+        SettingRow::MaxToolCalls,
+        SettingRow::PriceCurrency,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            SettingRow::Provider => "provider",
+            SettingRow::SignIn => "sign in",
+            SettingRow::BaseUrl => "base url",
+            SettingRow::Model => "model",
+            SettingRow::ApiKey => "api key",
+            SettingRow::Reasoning => "reasoning",
+            SettingRow::Permissions => "permissions",
+            SettingRow::AutoCommit => "auto-commit",
+            SettingRow::Theme => "theme",
+            SettingRow::ContextWindow => "context window",
+            SettingRow::MaxToolCalls => "max tool calls",
+            SettingRow::PriceCurrency => "price currency",
+        }
+    }
+
+    /// The row at a cursor position (clamped, so a stale cursor can't panic).
+    pub fn at(cursor: usize) -> SettingRow {
+        SettingRow::ALL[cursor.min(SettingRow::ALL.len() - 1)]
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum BannerColor {
@@ -307,8 +346,9 @@ pub enum Mode {
     Password { prompt: String },
     /// The ask_user tool: a visible one-line answer to the agent's question.
     Question { prompt: String },
-    /// The `/config` panel. `edit` holds the text buffer while a free-text
-    /// row (base url, model, api key, context window) is being edited.
+    /// The `/config` panel. `cursor` is a position in `SettingRow::ALL`;
+    /// `edit` holds the text buffer while a free-text row (base url, model,
+    /// api key, context window, max tool calls) is being edited.
     Settings { cursor: usize, edit: Option<String> },
     /// A generic selection list (state lives in `App::picker`): cursor +
     /// type-to-filter, used by `/model` for the fetched model list.
@@ -580,6 +620,18 @@ mod picker_tests {
         assert!(!TermCaps::from_env(env(&[("TERM", "xterm"), ("HAIKUCODE_MOUSE", "off")]), Os::Mac).mouse);
         // Half blocks are the platform's call.
         assert!(!TermCaps::from_env(env(&[("TERM", "xterm")]), Os::Haiku).half_blocks);
+    }
+
+    #[test]
+    fn every_setting_row_is_listed_once_with_its_own_label() {
+        let labels: Vec<&str> = SettingRow::ALL.iter().map(|r| r.label()).collect();
+        let mut unique = labels.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), labels.len(), "{labels:?}");
+        // Sign-in right under the provider it belongs to.
+        assert_eq!(&SettingRow::ALL[..2], &[SettingRow::Provider, SettingRow::SignIn]);
+        assert_eq!(SettingRow::at(99), SettingRow::PriceCurrency);
     }
 
     #[test]

@@ -288,7 +288,7 @@ impl App {
             Mode::Approval(_) => 2,
             Mode::ThemeSelect { .. } => THEMES.len() as u16 + 1,
             Mode::StatuslineSelect { items, .. } => items.len() as u16 + 1,
-            Mode::Settings { .. } => SETTING_ROWS.len() as u16 + 1,
+            Mode::Settings { .. } => SettingRow::ALL.len() as u16 + 1,
             Mode::Select => {
                 let n = self.picker.as_ref().map(|p| p.filtered().len()).unwrap_or(0);
                 let hint = self.picker.as_ref().and_then(|p| self.picker_hint(p)).is_some() as u16;

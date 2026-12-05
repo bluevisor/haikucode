@@ -4,7 +4,7 @@ use super::types::want_mouse_capture;
 use super::{
     echo_excerpt, palette_for, App, ConfigPatch, Handles, KeyCode, KeyEvent,
     KeyModifiers, Mode, ProviderDraft, ProviderStep, MouseAction, MouseButton, MouseEventKind, SelectKind, ECHO_LINES,
-    TAB_W, THEMES, UiConfig, UiEvent, View, WorkerCmd,
+    SettingRow, TAB_W, THEMES, UiConfig, UiEvent, View, WorkerCmd,
 };
 
 mod transcript;
