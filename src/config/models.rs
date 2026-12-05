@@ -48,18 +48,31 @@ impl Config {
     }
 
     /// The prices the cost readout uses: the active provider's list with the
-    /// active model's `models` overrides on top. A model with its own price
-    /// gets a cost readout even on a custom server without a list.
+    /// active model's `models` overrides on top. A model that prices both
+    /// input and output gets a cost readout even on a custom server without a
+    /// list; one price alone there isn't a list (the other would read 0), so
+    /// the cost stays hidden.
     pub fn effective_price_list(&self) -> Option<PriceList> {
         let base = self.price_list();
-        let Some(m) = self.model_settings().filter(|m| m.has_price() || (base.is_some() && m.price_currency.is_some())) else {
+        let Some(m) = self.model_settings() else {
             return base;
         };
-        let mut p = base.unwrap_or_default();
+        let currency = m.price_currency.as_ref().map(|c| c.trim().to_ascii_uppercase()).filter(|c| !c.is_empty());
+        let Some(mut p) = base else {
+            let (Some(price_in), Some(price_out)) = (m.price_in, m.price_out) else {
+                return None;
+            };
+            return Some(PriceList {
+                price_in,
+                price_out,
+                price_cached_in: m.price_cached_in,
+                price_currency: currency.unwrap_or_else(default_price_currency),
+            });
+        };
         if let Some(v) = m.price_in { p.price_in = v; }
         if let Some(v) = m.price_out { p.price_out = v; }
         if let Some(v) = m.price_cached_in { p.price_cached_in = Some(v); }
-        if let Some(c) = &m.price_currency { p.price_currency = c.trim().to_ascii_uppercase(); }
+        if let Some(c) = currency { p.price_currency = c; }
         Some(p)
     }
 

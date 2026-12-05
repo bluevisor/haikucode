@@ -280,6 +280,20 @@ fn the_config_panel_can_switch_the_price_currency() {
     assert_eq!(app.settings.price_currency(), "USD");
 }
 
+/// A custom server without a price list has a hidden cost; cycling the
+/// currency used to create a 0/0 list there, so the cost read 0.00.
+#[test]
+fn the_currency_row_does_nothing_without_a_price_list() {
+    let mut app = App::new(test_ui_config(), Vec::new());
+    let (h, cmd_rx) = test_handles();
+    app.settings.provider = "box".into();
+    let row = crate::ui::types::SETTING_ROWS.iter().position(|&r| r == 11).unwrap();
+    assert!(app.setting_value(11).contains("no price list"), "{}", app.setting_value(11));
+    app.activate_setting(row, 1, &h);
+    assert!(app.settings.effective_price_list().is_none(), "still hidden");
+    assert!(cmd_rx.try_recv().is_err(), "nothing sent to the worker");
+}
+
 /// The cost counter follows the provider for new spend only: tokens spent
 /// before a switch keep the price they were spent at, and a custom server
 /// without a price list prices nothing new (status line and /cost alike).

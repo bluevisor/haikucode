@@ -271,9 +271,6 @@ impl ModelSettings {
     fn is_empty(&self) -> bool {
         *self == ModelSettings::default()
     }
-    fn has_price(&self) -> bool {
-        self.price_in.is_some() || self.price_out.is_some()
-    }
 }
 
 /// One provider's price list, per 1M tokens. Stored per provider (the

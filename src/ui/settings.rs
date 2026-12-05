@@ -115,6 +115,13 @@ impl App {
             // provider's price list: cycling it relabels the cost, it doesn't
             // convert, and it patches that provider's list (not a global one).
             11 => {
+                // No price list (a custom server): the cost is hidden, and
+                // there's nothing whose currency could be relabeled.
+                if self.settings.effective_price_list().is_none() {
+                    let p = self.settings.provider.clone();
+                    self.push(Kind::Notice, format!("{p} has no price list to relabel: set prices.{p} in config.json to show a cost"));
+                    return;
+                }
                 let code = money::cycle_code(&self.settings.price_currency(), dir);
                 self.patch(ConfigPatch::PriceCurrency(code), h);
             }
@@ -456,10 +463,12 @@ impl App {
             10 => setting_max_tool_calls(s.max_tool_calls),
             11 => {
                 // Cycled off USD while the active provider still runs the
-                // built-in (USD-quoted) list: the prices are relabelled, not
+                // built-in (USD-quoted) list: the prices are relabeled, not
                 // converted, so say where the real ones go.
                 let currency = s.price_currency();
-                if currency != "USD" && !s.prices.contains_key(&s.provider) {
+                if s.effective_price_list().is_none() {
+                    "— (no price list to relabel)".into()
+                } else if currency != "USD" && !s.prices.contains_key(&s.provider) {
                     format!("{currency} (built-in list is still USD: set prices.{} in config.json)", s.provider)
                 } else {
                     currency

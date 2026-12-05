@@ -107,17 +107,26 @@ impl Config {
                 } else {
                     c
                 };
-                // The currency belongs to the active provider's list: the
-                // user-set one, else the built-in table, else a fresh list
-                // (a custom server whose currency was cycled in /config).
-                // A model with its own currency keeps it there instead.
-                let key = self.model_settings_key().filter(|k| self.models[*k].price_currency.is_some()).cloned();
+                // The currency belongs to the list the cost readout uses: a
+                // model's own (when it sets a currency, or prices a server
+                // that has no list), else the active provider's list, the
+                // user-set one or the built-in table's. With no list at all
+                // there is nothing to relabel: a fresh 0/0 list would turn a
+                // hidden (unknown) cost into a confident 0.00.
+                let no_base = self.price_list().is_none();
+                let key = self
+                    .model_settings_key()
+                    .filter(|k| {
+                        let m = &self.models[*k];
+                        m.price_currency.is_some() || (no_base && m.price_in.is_some() && m.price_out.is_some())
+                    })
+                    .cloned();
                 if let Some(k) = key {
                     self.models.entry(k).or_default().price_currency = Some(c);
-                } else {
-                    let mut list = self.price_list().unwrap_or_default();
+                } else if let Some(mut list) = self.price_list() {
                     list.price_currency = c;
                     self.prices.insert(self.provider.clone(), list);
+                    self.drop_built_in_price_copies();
                 }
             }
         }

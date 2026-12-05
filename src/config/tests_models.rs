@@ -350,6 +350,23 @@ fn per_model_temperature_and_prices_follow_the_model() {
     assert_eq!(c.effective_price_list(), None);
 }
 
+/// No list to relabel: cycling the currency on a custom server without a
+/// price list must not invent a 0/0 list (the cost would read 0.00 instead
+/// of staying hidden); one model price alone on such a server isn't a list.
+#[test]
+fn no_price_list_means_no_cost_not_a_zero_cost() {
+    let mut c = Config { provider: "box".into(), model: "local".into(), ..Default::default() };
+    c.apply_patch(&ConfigPatch::PriceCurrency("EUR".into()));
+    assert!(c.prices.is_empty() && c.effective_price_list().is_none());
+    c.models.insert("local".into(), ModelSettings { price_in: Some(1.0), ..Default::default() });
+    assert_eq!(c.effective_price_list(), None, "half a list stays hidden");
+    c.models.insert("local".into(), ModelSettings { price_in: Some(1.0), price_out: Some(2.0), ..Default::default() });
+    assert_eq!(c.effective_price_list().map(|p| (p.price_in, p.price_out)), Some((1.0, 2.0)));
+    // With a model-priced list, the currency belongs to the model's entry.
+    c.apply_patch(&ConfigPatch::PriceCurrency("eur".into()));
+    assert_eq!((c.price_currency().as_str(), c.prices.is_empty()), ("EUR", true));
+}
+
 #[test]
 fn the_wire_protocol_follows_the_provider() {
     // legacy top-level `api` belongs to the provider active when written
