@@ -139,11 +139,11 @@ impl Config {
         // the user never actually had.
         if let Some(true) = v.get("thinking").and_then(|x| x.as_bool()) {
             if matches!(cfg.provider.as_str(), "deepseek" | "zai") {
-                cfg.reasoning = "medium".into();
+                cfg.reasoning = Reasoning::Medium;
             }
         }
         if let Some(s) = v.get("permission").and_then(|x| x.as_str()) {
-            cfg.permission = s.to_string();
+            cfg.permission = PermMode::parse(s);
         }
         // The old global `auth_mode` is deliberately not read: it predates
         // per-provider sign-in, and a stale "sub" would follow every provider.
@@ -161,7 +161,7 @@ impl Config {
             cfg.temperature = Some(t);
         }
         if let Some(r) = v.get("reasoning").and_then(|x| x.as_str()) {
-            cfg.reasoning = normalize_reasoning(r);
+            cfg.reasoning = Reasoning::from(r);
         }
         if let Some(obj) = v.get("apis").and_then(|x| x.as_object()) {
             for (k, a) in obj {
@@ -436,8 +436,8 @@ impl Config {
         if let Some(m) = on_disk.merged_section("prices", serde_json::to_value(&on_disk.prices).unwrap_or_default()) {
             json["prices"] = m;
         }
-        if on_disk.permission != default_permission() {
-            json["permission"] = serde_json::json!(on_disk.permission);
+        if on_disk.permission != PermMode::default() {
+            json["permission"] = serde_json::json!(on_disk.permission.as_str());
         }
         if !on_disk.auth_modes.is_empty() {
             json["auth_modes"] = serde_json::to_value(&on_disk.auth_modes).unwrap_or_default();
@@ -448,8 +448,8 @@ impl Config {
         if let Some(t) = on_disk.temperature {
             json["temperature"] = serde_json::json!(t);
         }
-        if on_disk.reasoning != default_reasoning() {
-            json["reasoning"] = serde_json::json!(on_disk.reasoning);
+        if on_disk.reasoning != Reasoning::default() {
+            json["reasoning"] = serde_json::json!(on_disk.reasoning.as_str());
         }
         if !on_disk.apis.is_empty() {
             json["apis"] = serde_json::to_value(&on_disk.apis).unwrap_or_default();

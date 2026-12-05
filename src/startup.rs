@@ -182,11 +182,7 @@ pub(super) fn start_perm(cfg: &Config, auto: bool) -> u8 {
     if auto {
         return agent::PERM_AUTO;
     }
-    match cfg.permission.as_str() {
-        "yolo" | "bypass" | "auto" => agent::PERM_AUTO,
-        "plan" => agent::PERM_PLAN,
-        _ => agent::PERM_ASK,
-    }
+    cfg.permission.flag()
 }
 
 /// Chains onto the hook `ratatui::init` installed (it restores the terminal).

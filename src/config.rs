@@ -168,10 +168,10 @@ pub struct Config {
     /// installs it either way.
     #[serde(default = "default_true")]
     pub update_check: bool,
-    /// Permission mode new sessions start in: "ask", "yolo", or "plan" ("bypass"
-    /// and "auto" still load as yolo). Saved whenever the mode is switched.
-    #[serde(default = "default_permission")]
-    pub permission: String,
+    /// Permission mode new sessions start in. Saved whenever the mode is
+    /// switched.
+    #[serde(default)]
+    pub permission: PermMode,
     /// Max tool-call rounds per turn. 0 means "auto" (an internal safe limit).
     #[serde(default = "default_max_tool_calls")]
     pub max_tool_calls: u32,
@@ -179,12 +179,12 @@ pub struct Config {
     /// recommended sampling applies (see `temperature()`).
     #[serde(default)]
     pub temperature: Option<f64>,
-    /// How hard the model should reason: "auto" (send nothing; the model's own
-    /// default), "off", "low", "medium", "high", "xhigh" or "max". Mapped per provider in
-    /// `api::reasoning_fields` / the native adapters. Replaces the old
-    /// DeepSeek-only `thinking` bool, which still loads (true → "medium").
-    #[serde(default = "default_reasoning")]
-    pub reasoning: String,
+    /// How hard the model should reason (see `Reasoning`). Mapped per
+    /// provider in `api::reasoning_fields` / the native adapters. Replaces
+    /// the old DeepSeek-only `thinking` bool, which still loads (true →
+    /// medium).
+    #[serde(default)]
+    pub reasoning: Reasoning,
     /// Wire protocol per provider (`apis` in config.json): "chat" (OpenAI
     /// chat/completions), "messages" (Anthropic) or "responses" (OpenAI
     /// Responses). Unset, the provider decides (see `api_kind`). Per provider
@@ -308,9 +308,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_permission() -> String {
-    "ask".to_string()
-}
 fn default_max_tool_calls() -> u32 {
     0 // "auto" — see AUTO_STEPS in agent.rs
 }
@@ -337,24 +334,129 @@ fn default_price_out() -> f64 {
 /// default 0.15 miss / 0.6 output list.
 const DEEPSEEK_CACHE_HIT_PRICE: f64 = 0.003;
 
-/// The reasoning settings, in `/config` cycling order.
-/// `xhigh` and `max` go out as-is where the provider has them (current Claude
-/// models, newer OpenAI GPT-5 models, OpenRouter) and as `high` elsewhere.
-pub const REASONING_LEVELS: [&str; 7] = ["auto", "off", "low", "medium", "high", "xhigh", "max"];
-
-fn default_reasoning() -> String {
-    "auto".to_string()
+/// How hard the model should reason. Read and written as its lowercase name
+/// ("auto", "off", …), which the adapters match on via `as_str`. `XHigh` and
+/// `Max` go out as-is where the provider has them (current Claude models,
+/// newer OpenAI GPT-5 models, OpenRouter) and as `high` elsewhere.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reasoning {
+    /// Send nothing: the model's own default.
+    #[default]
+    Auto,
+    Off,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
 }
 
-/// A reasoning setting from config or `/effort`: one of `REASONING_LEVELS`
-/// (with "none"/"false" read as off and "on"/"true" as medium), else auto.
-pub fn normalize_reasoning(r: &str) -> String {
-    let r = r.trim().to_ascii_lowercase();
-    match r.as_str() {
-        "none" | "false" | "disabled" => "off".into(),
-        "on" | "true" | "enabled" => "medium".into(),
-        _ if REASONING_LEVELS.contains(&r.as_str()) => r,
-        _ => default_reasoning(),
+impl Reasoning {
+    /// Every level, in `/config` cycling order.
+    pub const ALL: [Reasoning; 7] =
+        [Reasoning::Auto, Reasoning::Off, Reasoning::Low, Reasoning::Medium, Reasoning::High, Reasoning::XHigh, Reasoning::Max];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reasoning::Auto => "auto",
+            Reasoning::Off => "off",
+            Reasoning::Low => "low",
+            Reasoning::Medium => "medium",
+            Reasoning::High => "high",
+            Reasoning::XHigh => "xhigh",
+            Reasoning::Max => "max",
+        }
+    }
+
+    /// A level typed in `/effort` or found in config.json, with the old
+    /// spellings ("none"/"false"/"disabled" for off, "on"/"true"/"enabled"
+    /// for medium). `None` when it names no level.
+    pub fn parse(s: &str) -> Option<Reasoning> {
+        let s = s.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "none" | "false" | "disabled" => Some(Reasoning::Off),
+            "on" | "true" | "enabled" => Some(Reasoning::Medium),
+            _ => Reasoning::ALL.into_iter().find(|r| r.as_str() == s),
+        }
+    }
+}
+
+impl std::fmt::Display for Reasoning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<&str> for Reasoning {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+/// An unknown name reads as auto (send nothing), as a hand-edited typo always has.
+impl From<&str> for Reasoning {
+    fn from(s: &str) -> Reasoning {
+        Reasoning::parse(s).unwrap_or_default()
+    }
+}
+
+/// The permission mode a session starts in, saved as "ask", "yolo" or
+/// "plan". The live mode is the shared `agent::PERM_*` flag; this is its
+/// persisted form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermMode {
+    /// Ask before each write, edit or command.
+    #[default]
+    Ask,
+    /// Approve everything.
+    Yolo,
+    /// Read-only: plan, don't touch.
+    Plan,
+}
+
+impl PermMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PermMode::Ask => "ask",
+            PermMode::Yolo => "yolo",
+            PermMode::Plan => "plan",
+        }
+    }
+
+    /// A saved name: "bypass" and "auto" are the old names for yolo;
+    /// anything unknown asks (the safe default).
+    pub fn parse(s: &str) -> PermMode {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "yolo" | "bypass" | "auto" => PermMode::Yolo,
+            "plan" => PermMode::Plan,
+            _ => PermMode::Ask,
+        }
+    }
+
+    /// The shared flag's value for this mode.
+    pub fn flag(self) -> u8 {
+        match self {
+            PermMode::Ask => crate::agent::PERM_ASK,
+            PermMode::Yolo => crate::agent::PERM_AUTO,
+            PermMode::Plan => crate::agent::PERM_PLAN,
+        }
+    }
+
+    /// The mode a shared flag value stands for.
+    pub fn from_flag(p: u8) -> PermMode {
+        match p {
+            crate::agent::PERM_AUTO => PermMode::Yolo,
+            crate::agent::PERM_PLAN => PermMode::Plan,
+            _ => PermMode::Ask,
+        }
+    }
+}
+
+impl From<&str> for PermMode {
+    fn from(s: &str) -> PermMode {
+        PermMode::parse(s)
     }
 }
 
@@ -393,10 +495,10 @@ impl Default for Config {
             show_thinking: false,
             statusline: Vec::new(),
             update_check: true,
-            permission: default_permission(),
+            permission: PermMode::Ask,
             max_tool_calls: default_max_tool_calls(),
             temperature: None,
-            reasoning: default_reasoning(),
+            reasoning: Reasoning::Auto,
             apis: BTreeMap::new(),
             key_from_env: false,
             custom_providers: Vec::new(),

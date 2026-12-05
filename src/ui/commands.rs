@@ -152,13 +152,12 @@ impl App {
             "provider" => self.provider_command(_arg, h),
             "effort" => match _arg {
                 Some(a) => {
-                    let level = crate::config::normalize_reasoning(a);
-                    if level == "auto" && !a.eq_ignore_ascii_case("auto") {
+                    if let Some(level) = crate::config::Reasoning::parse(a) {
+                        self.set_reasoning(level, h);
+                        self.push(Kind::Notice, format!("reasoning effort: {level}"));
+                    } else {
                         self.push(Kind::ErrorK, format!("unknown effort '{a}'"));
                         self.show_options("/effort");
-                    } else {
-                        self.set_reasoning(&level, h);
-                        self.push(Kind::Notice, format!("reasoning effort: {level}"));
                     }
                 }
                 None => {
@@ -506,9 +505,8 @@ impl App {
     }
 
     /// Change the reasoning setting: live in the worker, persisted, and shown.
-    pub(super) fn set_reasoning(&mut self, level: &str, h: &Handles) {
-        self.settings.reasoning = level.to_string();
-        let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::Reasoning(level.to_string())));
+    pub(super) fn set_reasoning(&mut self, level: crate::config::Reasoning, h: &Handles) {
+        self.patch(ConfigPatch::Reasoning(level), h);
     }
 
     pub(super) fn cost_lines(&self) -> Vec<String> {

@@ -23,13 +23,13 @@ fn patches_map_to_fields() {
         model: "gpt-4o-mini".into(),
     });
     assert_eq!((c.provider.as_str(), c.model.as_str()), ("openai", "gpt-4o-mini"));
-    c.apply_patch(&ConfigPatch::Reasoning("High".into()));
-    c.apply_patch(&ConfigPatch::Permission("plan".into()));
+    c.apply_patch(&ConfigPatch::Reasoning(Reasoning::High));
+    c.apply_patch(&ConfigPatch::Permission(PermMode::Plan));
     c.apply_patch(&ConfigPatch::AutoCommit(false));
     c.apply_patch(&ConfigPatch::ContextWindow(64000));
     c.apply_patch(&ConfigPatch::MaxToolCalls(42));
     assert_eq!(c.reasoning, "high");
-    assert_eq!(c.permission, "plan");
+    assert_eq!(c.permission, PermMode::Plan);
     assert!(!c.auto_commit);
     // A window set from the panel belongs to the model it's set on.
     assert_eq!(c.model_context_window(), Some(64000));

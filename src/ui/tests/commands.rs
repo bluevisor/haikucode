@@ -95,7 +95,7 @@ fn effort_command_sets_reasoning() {
     app.run_command("effort High", &h);
     assert_eq!(app.settings.reasoning, "high");
     let sent: Vec<WorkerCmd> = cmd_rx.try_iter().collect();
-    assert!(sent.iter().any(|c| matches!(c, WorkerCmd::Patch(ConfigPatch::Reasoning(r)) if r == "high")));
+    assert!(sent.iter().any(|c| matches!(c, WorkerCmd::Patch(ConfigPatch::Reasoning(r)) if *r == "high")));
     app.run_command("effort sideways", &h);
     assert_eq!(app.settings.reasoning, "high", "unchanged by a bad value");
     assert!(cmd_rx.try_iter().next().is_none());
@@ -146,7 +146,7 @@ fn yolo_command_toggles_and_records_the_mode() {
     app.run_command("auto", &h);
     assert_eq!((app.perm(), app.settings.permission.as_str()), (crate::agent::PERM_ASK, "ask"));
     app.cycle_perm();
-    assert_eq!(app.settings.permission, "yolo", "Shift+Tab is recorded too");
+    assert_eq!(app.settings.permission, crate::config::PermMode::Yolo, "Shift+Tab is recorded too");
 }
 
 #[test]

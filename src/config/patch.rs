@@ -19,9 +19,9 @@ pub enum ConfigPatch {
     ClearKey(String),
     BaseUrl(String),
     ApiKey(String),
-    /// `/effort` or the /config row: one of `REASONING_LEVELS`.
-    Reasoning(String),
-    Permission(String),
+    /// `/effort` or the /config row.
+    Reasoning(Reasoning),
+    Permission(PermMode),
     AutoCommit(bool),
     ContextWindow(u32),
     MaxToolCalls(u32),
@@ -102,8 +102,8 @@ impl Config {
                 self.api_keys.insert(self.provider.clone(), k.clone());
                 self.key_from_env = false;
             }
-            ConfigPatch::Reasoning(r) => self.reasoning = normalize_reasoning(r),
-            ConfigPatch::Permission(m) => self.permission = m.clone(),
+            ConfigPatch::Reasoning(r) => self.reasoning = *r,
+            ConfigPatch::Permission(m) => self.permission = *m,
             ConfigPatch::AutoCommit(b) => self.auto_commit = *b,
             ConfigPatch::ContextWindow(n) => self.set_context_window(*n),
             ConfigPatch::MaxToolCalls(n) => self.max_tool_calls = *n,

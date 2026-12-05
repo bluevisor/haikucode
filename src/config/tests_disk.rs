@@ -192,11 +192,11 @@ fn legacy_thinking_flag_keeps_its_old_reach() {
     let load = |v: serde_json::Value| {
         let mut c = Config::default();
         c.absorb_disk(&v);
-        c.reasoning
+        c.reasoning.as_str()
     };
     assert_eq!(load(serde_json::json!({"provider": "deepseek", "thinking": true})), "medium");
     assert_eq!(load(serde_json::json!({"provider": "zai", "thinking": true})), "medium");
-    assert_eq!(load(serde_json::json!({"provider": "splash", "thinking": true})), default_reasoning());
+    assert_eq!(load(serde_json::json!({"provider": "splash", "thinking": true})), "auto");
     // An explicit setting always wins.
     assert_eq!(load(serde_json::json!({"provider": "splash", "thinking": true, "reasoning": "high"})), "high");
 }
@@ -312,4 +312,23 @@ fn clearing_a_key_removes_the_entry_from_the_file() {
     assert!(!c.api_keys.contains_key("box"));
     let out = c.to_disk_json();
     assert!(out.get("api_keys").and_then(|m| m.get("box")).is_none(), "{out}");
+}
+
+/// Saved names, old spellings included, read back as the same modes and
+/// levels and are written back under their current names.
+#[test]
+fn permission_and_reasoning_names_round_trip() {
+    for (name, want) in [("yolo", PermMode::Yolo), ("bypass", PermMode::Yolo), ("auto", PermMode::Yolo), ("plan", PermMode::Plan), ("ask", PermMode::Ask), ("nonsense", PermMode::Ask)] {
+        assert_eq!(PermMode::parse(name), want, "{name}");
+        assert_eq!(PermMode::from_flag(want.flag()), want);
+    }
+    for (name, want) in [("High", Some(Reasoning::High)), ("xhigh", Some(Reasoning::XHigh)), ("true", Some(Reasoning::Medium)), ("disabled", Some(Reasoning::Off)), ("huge", None)] {
+        assert_eq!(Reasoning::parse(name), want, "{name}");
+    }
+    let mut c = Config::default();
+    c.absorb_disk(&serde_json::json!({"permission": "bypass", "reasoning": "on"}));
+    assert_eq!((c.permission, c.reasoning), (PermMode::Yolo, Reasoning::Medium));
+    let out = c.to_disk_json();
+    assert_eq!((out["permission"].as_str(), out["reasoning"].as_str()), (Some("yolo"), Some("medium")));
+    assert!(Config::default().to_disk_json().get("permission").is_none());
 }

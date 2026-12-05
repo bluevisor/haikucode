@@ -147,9 +147,11 @@ impl App {
     /// the same mode (like effort and the brief view).
     pub(super) fn set_perm(&mut self, p: u8) {
         self.perm.store(p, Ordering::Relaxed);
-        let name = perm_name(p);
-        self.settings.permission = name.to_string();
-        Config::persist_patch(&ConfigPatch::Permission(name.to_string()));
+        // The live mode is the shared flag; the worker's config copy has no
+        // use for it, so the patch is applied here and saved directly.
+        let patch = ConfigPatch::Permission(crate::config::PermMode::from_flag(p));
+        self.settings.apply_patch(&patch);
+        Config::persist_patch(&patch);
     }
 
     pub(super) fn perm(&self) -> u8 {

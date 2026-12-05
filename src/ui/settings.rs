@@ -86,7 +86,7 @@ impl App {
                 self.setup_provider(&p);
             }
             5 => {
-                let levels = crate::config::REASONING_LEVELS;
+                let levels = crate::config::Reasoning::ALL;
                 let i = levels.iter().position(|l| *l == self.settings.reasoning).unwrap_or(0);
                 self.set_reasoning(levels[cycle(i, levels.len())], h);
             }
@@ -455,7 +455,7 @@ impl App {
                     format!("{how} — not set up (Enter to set up)")
                 }
             }
-            5 => s.reasoning.clone(),
+            5 => s.reasoning.to_string(),
             6 => perm_name(self.perm()).to_string(),
             7 => if s.auto_commit { "on".into() } else { "off".into() },
             8 => self.palette.name.to_string(),
