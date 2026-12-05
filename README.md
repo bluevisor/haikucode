@@ -240,7 +240,7 @@ memory, sessions, skills) into `~/.config/haikucode`.
   past 50 per directory or 400 overall. One-shot runs are saved only with
   `-c` / `-r`.
 - **Composer niceties** — a `/` command palette (suggestions ranked by your
-  usage; ↑/↓ select, Tab fills, Enter runs), `@file` attach, Tab autocomplete
+  usage; ↑/↓ select, Tab or → fills, Enter runs), `@file` attach, Tab autocomplete
   (commands + paths), history, word-skip and word-delete, code-block
   highlighting.
 - **Multi-line prompts** — pasted text keeps its newlines and tabs;
@@ -580,7 +580,7 @@ Type `/` in the composer for the ranked palette, or `/help` for the full list.
 | `Alt`/`Ctrl`/`Cmd + ←/→` | word / line motion |
 | `Option`/`Alt + Backspace` | delete word backward |
 | `Option`/`Alt + Delete` | delete word forward |
-| `Tab` | autocomplete commands / paths |
+| `Tab` / `→` | autocomplete commands / paths; → also accepts the suggested prompt |
 | `Ctrl+L` | redraw screen |
 | `Esc` | interrupt turn / clear line; on an approval prompt: deny and stop |
 | `Y` / `N` / `P` / `A` | approval prompt: yes / no (model continues) / don't ask again for this pattern / YOLO (approve everything) |

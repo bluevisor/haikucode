@@ -244,7 +244,7 @@ The commit ids above are Haiku Code's own per-edit checkpoints, kept on the
   budget spent nearest-first).
 - Session persistence + resume (`haikucode --continue`, per working directory).
 - Composer: typing `/` opens a command palette (suggestions ranked by your
-  usage history; ↑/↓ select, Tab fills, Enter runs), `@file` attach, Tab
+  usage history; ↑/↓ select, Tab or → fills, Enter runs), `@file` attach, Tab
   autocomplete (commands + paths), history (↑/↓ on the composer's first/last line),
   word-skip (Alt/Ctrl/Cmd + arrows), word-delete (Option/Alt+Backspace and
   Option/Alt+Delete), readline line editing (Ctrl+A/E line start/end,

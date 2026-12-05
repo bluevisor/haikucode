@@ -497,6 +497,11 @@ pub(super) fn key_action(ctx: KeyCtx, key: KeyEvent) -> KeyAction {
         KeyCode::Up if ctrl_or_alt => KeyAction::Scroll(-SCROLL_STEP),
         KeyCode::Down if ctrl_or_alt => KeyAction::Scroll(SCROLL_STEP),
         KeyCode::Left => KeyAction::Edit(EditOp::CharLeft),
+        // Like Tab, → takes what is on offer: the highlighted `/` palette
+        // entry, or the ghost suggestion on an empty line. With nothing on
+        // offer it is plain cursor motion.
+        KeyCode::Right if !busy && ctx.slash_cmd && ctx.slash_open => KeyAction::FillPalette,
+        KeyCode::Right if !busy && ctx.has_suggestion && ctx.draft_empty => KeyAction::AcceptSuggestion,
         KeyCode::Right => KeyAction::Edit(EditOp::CharRight),
         KeyCode::Home => KeyAction::Edit(EditOp::LineStart),
         KeyCode::End => KeyAction::Edit(EditOp::LineEnd),
@@ -745,6 +750,20 @@ mod tests {
         // With a draft, the suggestion waits and Tab completes the @path.
         assert_eq!(key_action(KeyCtx { has_suggestion: true, ..idle }, tab), KeyAction::Complete);
         assert_eq!(key_action(idle, tab), KeyAction::Complete);
+    }
+
+    #[test]
+    fn right_takes_what_is_on_offer_like_tab() {
+        let right = k(KeyCode::Right, NONE);
+        let idle = ctx(KeyMode::Idle);
+        assert_eq!(key_action(KeyCtx { slash_cmd: true, slash_open: true, ..idle }, right), KeyAction::FillPalette);
+        assert_eq!(key_action(KeyCtx { has_suggestion: true, draft_empty: true, ..idle }, right), KeyAction::AcceptSuggestion);
+        // Nothing on offer (or a `/word` matching no command): cursor motion.
+        assert_eq!(key_action(KeyCtx { slash_cmd: true, ..idle }, right), KeyAction::Edit(EditOp::CharRight));
+        assert_eq!(key_action(KeyCtx { has_suggestion: true, ..idle }, right), KeyAction::Edit(EditOp::CharRight));
+        // While busy → only moves the cursor.
+        let busy = KeyCtx { has_suggestion: true, draft_empty: true, ..ctx(KeyMode::Busy) };
+        assert_eq!(key_action(busy, right), KeyAction::Edit(EditOp::CharRight));
     }
 
     #[test]
