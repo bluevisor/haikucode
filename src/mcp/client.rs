@@ -18,6 +18,10 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+/// How long a token-store update waits for another instance's lock (which
+/// may be in the middle of a refresh request).
+const TOKEN_LOCK_WAIT: Duration = Duration::from_secs(15);
+
 // ---------------------------------------------------------------------------
 // The client: every configured server, running or not
 // ---------------------------------------------------------------------------
@@ -50,11 +54,15 @@ pub struct Mcp {
     status: Vec<ServerStatus>,
     /// Where approvals and OAuth tokens are kept (haikucode's config dir).
     store: PathBuf,
+    /// Refreshed tokens that couldn't be written back to the store, by server
+    /// URL, with the error. Used in place of the (now retired) copy on disk
+    /// and shown in the server's status, so the failure isn't silent.
+    unsaved: BTreeMap<String, (Token, String)>,
 }
 
 impl Mcp {
     pub fn disabled() -> Mcp {
-        Mcp { slots: Vec::new(), tools: Vec::new(), status: Vec::new(), store: crate::config::config_dir() }
+        Mcp::start(Vec::new(), crate::config::config_dir())
     }
 
     /// Start `entries` (see `entries`), keeping approvals and tokens under
@@ -62,7 +70,7 @@ impl Mcp {
     /// entry) stay stopped. Failures are recorded in `status` (and reported via
     /// `/mcp`), never fatal.
     pub fn start(entries: Vec<(String, McpServerConfig, Origin)>, store: PathBuf) -> Mcp {
-        let mut mcp = Mcp { slots: Vec::new(), tools: Vec::new(), status: Vec::new(), store };
+        let mut mcp = Mcp { slots: Vec::new(), tools: Vec::new(), status: Vec::new(), store, unsaved: BTreeMap::new() };
         mcp.sync(entries);
         mcp
     }
@@ -171,6 +179,17 @@ impl Mcp {
         }
         self.tools = tools;
         self.status = self.slots.iter().map(Slot::status).collect();
+        if !self.unsaved.is_empty() {
+            for (slot, st) in self.slots.iter().zip(&mut self.status) {
+                let url = expanded(&slot.cfg).map(|c| c.url).unwrap_or_default();
+                if let Some((_, e)) = self.unsaved.get(&url) {
+                    st.detail.push_str(&format!(
+                        " — its refreshed sign-in couldn't be saved ({e}); it works until haikucode exits, then needs /mcp login {}",
+                        slot.name
+                    ));
+                }
+            }
+        }
     }
 
     pub fn tools(&self) -> &[McpTool] {
@@ -227,6 +246,9 @@ impl Mcp {
             let token = self.bearer(&url, false);
             if let Some(s) = self.slots[i].server.as_mut() {
                 s.set_token(token);
+            }
+            if !self.unsaved.is_empty() {
+                self.rebuild();
             }
         }
         let r = self.slots[i].server.as_mut().map(|s| s.request(method, params.clone(), timeout, cancel));
@@ -488,10 +510,11 @@ impl Mcp {
             token_endpoint: plan.token,
             resource: plan.resource,
         };
-        let path = self.store.join(TOKENS_FILE);
-        let mut all: BTreeMap<String, Token> = read_store(&path);
-        all.insert(cfg.url.clone(), token);
-        write_store(&path, &all)?;
+        self.update_tokens(|all| {
+            all.insert(cfg.url.clone(), token);
+            Ok(())
+        })?;
+        self.unsaved.remove(&cfg.url);
         self.open(i);
         self.rebuild();
         match &self.slots[i].state {
@@ -504,12 +527,12 @@ impl Mcp {
     pub fn logout(&mut self, name: &str) -> Result<String, String> {
         let i = self.slot(name)?;
         let url = expanded(&self.slots[i].cfg)?.url;
-        let path = self.store.join(TOKENS_FILE);
-        let mut all: BTreeMap<String, Token> = read_store(&path);
-        if all.remove(&url).is_none() {
-            return Err(format!("not signed in to {name}."));
-        }
-        write_store(&path, &all)?;
+        let had_unsaved = self.unsaved.remove(&url).is_some();
+        self.update_tokens(|all| match all.remove(&url) {
+            Some(_) => Ok(()),
+            None if had_unsaved => Ok(()),
+            None => Err(format!("not signed in to {name}.")),
+        })?;
         if let Some(mut s) = self.slots[i].server.take() {
             s.close();
         }
@@ -518,45 +541,88 @@ impl Mcp {
         Ok(format!("signed out of {name}."))
     }
 
+    /// Read-modify-write the token store under its cross-process lock, so two
+    /// instances never overwrite each other's changes. `edit` returning Err
+    /// leaves the file untouched.
+    fn update_tokens(&self, edit: impl FnOnce(&mut BTreeMap<String, Token>) -> Result<(), String>) -> Result<(), String> {
+        let path = self.store.join(TOKENS_FILE);
+        crate::config::with_lock(&path, TOKEN_LOCK_WAIT, || {
+            let mut all: BTreeMap<String, Token> = read_store(&path);
+            edit(&mut all)?;
+            write_store(&path, &all)
+        })
+        .map_err(|e| format!("the sign-in store is busy ({e}); try again"))?
+    }
+
     /// The bearer token for `url`: refreshed first when it's about to lapse
     /// (or `force`d, after a 401). None without a stored grant.
-    fn bearer(&self, url: &str, force: bool) -> Option<String> {
+    ///
+    /// The refresh is a read-modify-write of mcp-oauth.json done under its
+    /// lock, re-reading the token inside it: refresh tokens are often
+    /// single-use, so two instances refreshing from the same copy meant one
+    /// saved a token the server had already retired (and the next launch
+    /// needed a new sign-in). If the copy on disk changed while we waited,
+    /// another instance already refreshed, and its token is used as is.
+    fn bearer(&mut self, url: &str, force: bool) -> Option<String> {
         let path = self.store.join(TOKENS_FILE);
-        let mut all: BTreeMap<String, Token> = read_store(&path);
-        let t = all.get(url)?.clone();
-        let stale = t.expires_at != 0 && crate::config::now_unix() + 60 >= t.expires_at;
-        if !(force || stale) || t.refresh_token.is_empty() {
-            return (!force).then_some(t.access_token);
+        let stale = |t: &Token| t.expires_at != 0 && crate::config::now_unix() + 60 >= t.expires_at;
+        let current = |unsaved: &BTreeMap<String, (Token, String)>, all: &BTreeMap<String, Token>| {
+            unsaved.get(url).map(|(t, _)| t.clone()).or_else(|| all.get(url).cloned())
+        };
+        let seen = current(&self.unsaved, &read_store(&path))?;
+        if !(force || stale(&seen)) || seen.refresh_token.is_empty() {
+            return (!force).then_some(seen.access_token);
         }
-        let p = crate::auth::OAuthProvider {
-            key: url.to_string(),
-            label: url.to_string(),
-            auth_url: String::new(),
-            token_url: t.token_endpoint.clone(),
-            client_id: t.client_id.clone(),
-            client_secret: t.client_secret.clone(),
-            scope: String::new(),
-            redirect_port: 0,
-            redirect_path: String::new(),
-            extra: Vec::new(),
-            token_extra: if t.resource.is_empty() { Vec::new() } else { vec![("resource".into(), t.resource.clone())] },
-        };
-        let old = crate::config::OAuthToken {
-            access_token: t.access_token.clone(),
-            refresh_token: t.refresh_token.clone(),
-            expires_at: t.expires_at,
-            account_id: String::new(),
-        };
-        let fresh = crate::auth::refresh(&p, &old).ok()?;
-        let updated = Token {
-            access_token: fresh.access_token.clone(),
-            refresh_token: fresh.refresh_token,
-            expires_at: fresh.expires_at,
-            ..t
-        };
-        all.insert(url.to_string(), updated);
-        let _ = write_store(&path, &all);
-        Some(fresh.access_token)
+        let unsaved = &mut self.unsaved;
+        let locked = crate::config::with_lock(&path, TOKEN_LOCK_WAIT, || {
+            let mut all: BTreeMap<String, Token> = read_store(&path);
+            let t = current(unsaved, &all)?; // None: signed out meanwhile
+            if t.access_token != seen.access_token && !stale(&t) {
+                return Some(t.access_token);
+            }
+            let p = crate::auth::OAuthProvider {
+                key: url.to_string(),
+                label: url.to_string(),
+                auth_url: String::new(),
+                token_url: t.token_endpoint.clone(),
+                client_id: t.client_id.clone(),
+                client_secret: t.client_secret.clone(),
+                scope: String::new(),
+                redirect_port: 0,
+                redirect_path: String::new(),
+                extra: Vec::new(),
+                token_extra: if t.resource.is_empty() { Vec::new() } else { vec![("resource".into(), t.resource.clone())] },
+            };
+            let old = crate::config::OAuthToken {
+                access_token: t.access_token.clone(),
+                refresh_token: t.refresh_token.clone(),
+                expires_at: t.expires_at,
+                account_id: String::new(),
+            };
+            let fresh = crate::auth::refresh(&p, &old).ok()?;
+            let updated = Token {
+                access_token: fresh.access_token.clone(),
+                refresh_token: fresh.refresh_token,
+                expires_at: fresh.expires_at,
+                ..t
+            };
+            all.insert(url.to_string(), updated.clone());
+            match write_store(&path, &all) {
+                Ok(()) => {
+                    unsaved.remove(url);
+                }
+                Err(e) => {
+                    unsaved.insert(url.to_string(), (updated, e));
+                }
+            }
+            Some(fresh.access_token)
+        });
+        match locked {
+            Ok(token) => token,
+            // Another instance holds the store for too long: use what we
+            // have; a 401 brings us back here.
+            Err(_) => (!force).then_some(seen.access_token),
+        }
     }
 
     fn slot(&self, name: &str) -> Result<usize, String> {
@@ -960,5 +1026,78 @@ done
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!alive(), "sleep {pid} outlived its server");
+    }
+
+    /// Two instances find the same expired token at once. Refresh tokens are
+    /// single-use here (like many providers): only one may refresh, and the
+    /// other must pick up the rotated token from disk instead of spending
+    /// the retired one and saving a dead grant.
+    #[test]
+    fn concurrent_refreshes_rotate_the_token_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let refreshes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = refreshes.clone();
+        std::thread::spawn(move || {
+            let mut live = "rt1".to_string();
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0;
+                loop {
+                    let mut l = String::new();
+                    reader.read_line(&mut l).unwrap();
+                    let l = l.trim_end().to_ascii_lowercase();
+                    if l.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = l.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8(body).unwrap();
+                let rt = body.split('&').find_map(|kv| kv.strip_prefix("refresh_token=")).unwrap_or("").to_string();
+                log.lock().unwrap().push(rt.clone());
+                // Slow, to make sure the second instance arrives mid-refresh.
+                std::thread::sleep(Duration::from_millis(300));
+                let reply = if rt == live {
+                    let n = log.lock().unwrap().len();
+                    live = format!("rt{}", n + 1);
+                    json!({"access_token": format!("at{}", n + 1), "refresh_token": live, "expires_in": 3600}).to_string()
+                } else {
+                    String::new()
+                };
+                let status = if reply.is_empty() { "400 Bad Request" } else { "200 OK" };
+                let _ = s.write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())
+                        .as_bytes(),
+                );
+            }
+        });
+        let store = scratch("oauth-race");
+        let url = "https://mcp.example.com/mcp".to_string();
+        let expired = Token {
+            access_token: "at1".into(),
+            refresh_token: "rt1".into(),
+            expires_at: 1,
+            token_endpoint: token_url,
+            client_id: "cid".into(),
+            ..Default::default()
+        };
+        write_store(&store.join(TOKENS_FILE), &BTreeMap::from([(url.clone(), expired)])).unwrap();
+        let racers: Vec<_> = (0..2)
+            .map(|_| {
+                let (store, url) = (store.clone(), url.clone());
+                std::thread::spawn(move || Mcp::start(Vec::new(), store).bearer(&url, false))
+            })
+            .collect();
+        let got: Vec<Option<String>> = racers.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(got, [Some("at2".to_string()), Some("at2".to_string())]);
+        assert_eq!(*refreshes.lock().unwrap(), ["rt1"], "one refresh, never a retired token");
+        let saved: BTreeMap<String, Token> = read_store(&store.join(TOKENS_FILE));
+        assert_eq!(saved[&url].refresh_token, "rt2");
+        assert!(!store.join(format!("{TOKENS_FILE}.lock")).exists(), "lock released");
     }
 }
