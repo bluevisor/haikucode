@@ -171,22 +171,16 @@ fn search_backend(
     }
 }
 
-/// DeepSeek search reuses the chat key when DeepSeek is the provider. The
-/// read-only tools run without the worker's config, so it's read from disk,
-/// and only when `search_backend` asks for it.
-fn deepseek_chat_key() -> Option<String> {
-    let c = crate::config::Config::load();
-    (c.provider == "deepseek" && !c.api_key.trim().is_empty()).then_some(c.api_key)
-}
-
 /// Search the web and return numbered "title / url / snippet" rows.
-pub fn web_search(http: &ureq::Agent, query: &str) -> String {
+/// `chat_key`: the DeepSeek chat key when DeepSeek is the provider (the
+/// caller's config decides), which DeepSeek search falls back to.
+pub fn web_search(http: &ureq::Agent, query: &str, chat_key: Option<&str>) -> String {
     if query.trim().is_empty() {
         return "ERROR: empty query".into();
     }
     let s = |k: &str| crate::config::setting(k).and_then(|v| v.as_str().map(str::to_string)).filter(|v| !v.trim().is_empty());
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let backend = match search_backend(s("web_search").as_deref(), s("web_search_url"), s("web_search_key"), env, deepseek_chat_key) {
+    let backend = match search_backend(s("web_search").as_deref(), s("web_search_url"), s("web_search_key"), env, || chat_key.map(str::to_string)) {
         Ok(b) => b,
         Err(e) => return e,
     };
@@ -534,7 +528,7 @@ mod tests {
     #[ignore] // hits the network; run with `cargo test -- --ignored`
     fn web_search_real() {
         let http = crate::api::agent_http();
-        let out = web_search(&http, "rust programming language");
+        let out = web_search(&http, "rust programming language", None);
         assert!(out.contains("rust-lang.org"), "got: {out}");
     }
 

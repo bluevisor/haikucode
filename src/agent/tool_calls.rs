@@ -46,6 +46,8 @@ impl Worker {
             calls.push((call, early));
         }
         let http = &self.http;
+        let search_key = self.deepseek_search_key();
+        let search_key = search_key.as_deref();
         let mut ran: Vec<Option<String>> = vec![None; calls.len()];
         // Bounded fan-out: a Pi Zero has one core and 512 MB.
         let todo: Vec<usize> = (0..calls.len()).filter(|&k| calls[k].1.is_none()).collect();
@@ -56,7 +58,7 @@ impl Worker {
                     .map(|&k| {
                         let (call, _) = &calls[k];
                         let args = call.args.as_ref().unwrap_or(&Value::Null);
-                        (k, sc.spawn(move || run_readonly(http, &call.name, args)))
+                        (k, sc.spawn(move || run_readonly(http, &call.name, args, search_key)))
                     })
                     .collect();
                 handles
@@ -185,6 +187,13 @@ impl Worker {
         result
     }
 
+    /// The DeepSeek chat key, when DeepSeek is the provider: DeepSeek web
+    /// search reuses it. Taken from this worker's config, the one in effect,
+    /// not re-read from disk inside the search.
+    fn deepseek_search_key(&self) -> Option<String> {
+        (self.cfg.provider == "deepseek" && !self.cfg.api_key.trim().is_empty()).then(|| self.cfg.api_key.clone())
+    }
+
     /// Run one call the gate let through. `ask`: show the preview and get the
     /// user's yes first. Each arm owns only its preview and prompt text.
     fn run_tool_inner(&mut self, name: &str, args: &Value, ask: bool, target: &str) -> String {
@@ -192,7 +201,8 @@ impl Worker {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
         match name {
             n if parallel_safe(n) => {
-                let r = run_readonly(&self.http, n, args);
+                let key = self.deepseek_search_key();
+                let r = run_readonly(&self.http, n, args, key.as_deref());
                 self.result_event(&r);
                 r
             }
@@ -563,7 +573,9 @@ fn edit_paths(args: &Value) -> Vec<String> {
 
 /// The read-only tools' own work, free of the worker so a batch can run on
 /// threads. Also the sequential path for these tools, so both behave alike.
-fn run_readonly(http: &ureq::Agent, name: &str, args: &Value) -> String {
+/// `search_key`: the chat key DeepSeek web search may reuse (see
+/// `Worker::deepseek_search_key`), handed in rather than read from disk.
+fn run_readonly(http: &ureq::Agent, name: &str, args: &Value, search_key: Option<&str>) -> String {
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
     match name {
         "read_file" => tools::read_file(
@@ -579,7 +591,7 @@ fn run_readonly(http: &ureq::Agent, name: &str, args: &Value) -> String {
         ),
         "glob" => tools::glob_search(s("pattern")),
         "web_fetch" => tools::web_fetch(http, s("url")),
-        "web_search" => tools::web_search(http, s("query")),
+        "web_search" => tools::web_search(http, s("query"), search_key),
         "recall" => tools::recall(args.get("query").and_then(|v| v.as_str())),
         "skill" => crate::commands::skill_tool(s("name")),
         _ => format!("ERROR: {name} is not a read-only tool"),
