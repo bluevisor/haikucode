@@ -60,6 +60,16 @@ fn split_url(url: &str) -> Option<(String, String)> {
     Some((format!("{scheme}://{host}"), path))
 }
 
+/// Whether the protected-resource metadata's `resource` names this server:
+/// the same origin, and a path that is the server's own or one of its parent
+/// segments (some servers advertise their root for an MCP endpoint at /mcp).
+/// Anything else would get a token minted for another audience (RFC 9728
+/// section 3.3), which a malicious server could then replay there.
+fn resource_covers(resource: &str, server_url: &str) -> bool {
+    let (Some((ro, rp)), Some((so, sp))) = (split_url(resource), split_url(server_url)) else { return false };
+    ro == so && (rp.is_empty() || sp == rp || sp.starts_with(&format!("{rp}/")))
+}
+
 /// Where to look for the protected-resource metadata (RFC 9728) of a server
 /// when its 401 didn't say: path-specific first, then the root.
 fn resource_metadata_urls(server_url: &str) -> Vec<String> {
@@ -111,6 +121,9 @@ fn auth_plan(server_url: &str, challenge: Option<&str>, prm: Option<&Value>, asm
         .and_then(|p| p.get("resource").and_then(Value::as_str))
         .map(str::to_string)
         .unwrap_or_else(|| format!("{origin}{path}"));
+    if !resource_covers(&resource, server_url) {
+        return Err(format!("the server's metadata names the resource {resource}, not {server_url}; refusing to sign in for another audience"));
+    }
     let issuer = prm
         .and_then(|p| p.get("authorization_servers").and_then(Value::as_array))
         .and_then(|a| a.first())
@@ -250,5 +263,20 @@ mod tests {
         // No PKCE, no deal.
         let plain = json!({"authorization_endpoint": "x", "token_endpoint": "y", "code_challenge_methods_supported": ["plain"]});
         assert!(auth_plan("https://srv.example.com/mcp", None, None, Some(&plain)).is_err());
+    }
+
+    /// The metadata's `resource` must name the server signed in to: a token
+    /// for another audience is refused before any browser opens.
+    #[test]
+    fn oauth_plan_refuses_a_resource_for_another_audience() {
+        let prm = |r: &str| json!({"resource": r, "authorization_servers": ["https://auth.example.com"]});
+        let ok = |r: &str| auth_plan("https://API.example.com/mcp/", None, Some(&prm(r)), None).is_ok();
+        assert!(ok("https://api.example.com/mcp"));
+        assert!(ok("https://api.example.com/")); // the server's root
+        assert!(!ok("https://other.example.com/mcp"));
+        assert!(!ok("http://api.example.com/mcp")); // another scheme is another origin
+        assert!(!ok("https://api.example.com/mcp-admin")); // a sibling, not a parent
+        assert!(!ok("https://api.example.com/mcp/deeper"));
+        assert!(!ok("not a url"));
     }
 }
