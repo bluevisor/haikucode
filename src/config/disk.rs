@@ -83,9 +83,9 @@ impl Config {
             // so a hand-edited config can't cause a broken UI.
             cfg.theme = if crate::ui::is_theme_name(&s) { s } else { default_theme() };
         }
+        // 0 is auto, like an absent key: pinning it made every turn compact.
         if let Some(n) = v.get("context_window").and_then(|x| x.as_u64()) {
-            cfg.context_window = n as u32;
-            cfg.context_window_explicit = true;
+            cfg.context_window = std::num::NonZeroU32::new(n.min(u32::MAX as u64) as u32);
         }
         // Per-model overrides; one malformed entry is skipped on its own.
         cfg.absorb_section(v, "models", |val| serde_json::from_value::<ModelSettings>(val.clone()).ok(), |c, k, mut ms| {
@@ -336,13 +336,6 @@ impl Config {
                 }
             }
         }
-        // When the user hasn't pinned a window, derive it from the model so the
-        // ctx bar and compaction limit match the model's real capacity rather
-        // than a stale 128k default. The worker refines this from the provider's
-        // /models metadata (for providers that advertise it) once it's running.
-        if !cfg.context_window_explicit {
-            cfg.context_window = known_context_window(&cfg.model);
-        }
         cfg
     }
 
@@ -411,10 +404,10 @@ impl Config {
         if !on_disk.auto_commit {
             json["auto_commit"] = serde_json::json!(false);
         }
-        // Only persist a window the user pinned; an auto-derived value stays out
-        // of the file so it keeps tracking the model on later launches.
-        if on_disk.context_window_explicit {
-            json["context_window"] = serde_json::json!(on_disk.context_window);
+        // Only a window the user pinned is ever in the file; an auto one keeps
+        // tracking the model on later launches.
+        if let Some(n) = on_disk.context_window {
+            json["context_window"] = serde_json::json!(n.get());
         }
         let models: BTreeMap<&String, &ModelSettings> = on_disk.models.iter().filter(|(_, m)| !m.is_empty()).collect();
         if let Some(m) = on_disk.merged_section("models", serde_json::to_value(&models).unwrap_or_default()) {

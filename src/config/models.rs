@@ -167,25 +167,53 @@ impl Config {
         self.model_settings().and_then(|m| m.context_window)
     }
 
-    /// The window the ctx bar and compaction use before any provider
-    /// detection: the active model's entry, else `context_window`.
-    pub fn effective_context_window(&self) -> u32 {
-        self.model_context_window().unwrap_or(self.context_window)
+    /// The window the user set for the active model: its `models` entry,
+    /// else the global pin. `None` is auto.
+    pub fn pinned_context_window(&self) -> Option<u32> {
+        self.model_context_window().or(self.context_window.map(std::num::NonZeroU32::get))
     }
 
-    /// Pin a context window from `/config`: update the active model's entry
-    /// when it has one (that is the value in effect), else the global one.
-    pub fn set_context_window(&mut self, n: u32) {
-        let n = n.max(1);
-        // A window is a property of the model: pinning it globally would
-        // carry a 128k window over to an 8k model on the next /model.
+    /// The window the ctx bar and compaction size against: the user's (see
+    /// `pinned_context_window`), else what the provider advertised for this
+    /// model (`detected`, which the worker looks up), else the built-in table.
+    pub fn effective_context_window_with(&self, detected: Option<u32>) -> u32 {
+        self.pinned_context_window()
+            .or(detected.filter(|n| *n > 0))
+            .unwrap_or_else(|| known_context_window(&self.model))
+    }
+
+    /// `effective_context_window_with` before any provider detection.
+    pub fn effective_context_window(&self) -> u32 {
+        self.effective_context_window_with(None)
+    }
+
+    /// Pin a context window from `/config` (`None`: back to auto). A window
+    /// is a property of the model: pinning it globally would carry a 128k
+    /// window over to an 8k model on the next /model, so it's set on the
+    /// active model's entry. Going back to auto clears both that and any
+    /// global pin, so the window really is auto afterwards.
+    pub fn set_context_window(&mut self, n: Option<std::num::NonZeroU32>) {
         if self.model.is_empty() {
             self.context_window = n;
-            self.context_window_explicit = true;
             return;
         }
-        let k = self.model_settings_key().cloned().unwrap_or_else(|| self.model.clone());
-        self.models.entry(k).or_default().context_window = Some(n);
+        let key = self.model_settings_key().cloned();
+        match n {
+            Some(n) => {
+                let k = key.unwrap_or_else(|| self.model.clone());
+                self.models.entry(k).or_default().context_window = Some(n.get());
+            }
+            None => {
+                self.context_window = None;
+                if let Some(k) = key {
+                    let m = self.models.get_mut(&k).expect("key came from the map");
+                    m.context_window = None;
+                    if m.is_empty() {
+                        self.models.remove(&k);
+                    }
+                }
+            }
+        }
     }
 
     pub fn sync_active_custom(&mut self) {

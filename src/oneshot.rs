@@ -56,7 +56,7 @@ pub(super) fn read_stdin_capped(cap: u64) -> String {
 /// Run one task to completion without the TUI. Returns false when the run
 /// reported an error (or `--output` couldn't be written), for the exit status.
 pub(super) fn run_oneshot(
-    mut cfg: Config,
+    cfg: Config,
     messages: Vec<Message>,
     session: Option<std::path::PathBuf>,
     task: String,
@@ -75,15 +75,15 @@ pub(super) fn run_oneshot(
         .unwrap_or_default();
     // The TUI refines the window from /models while the user types; a
     // one-shot sends its prompt at once, so look it up first or the first
-    // turn is sized against the table's guess. In memory only: never saved.
-    if cfg.model_context_window().is_none() && !cfg.context_window_explicit {
-        if let Some(n) = api::context_window(&api::agent_http(), &cfg, &cfg.model) {
-            cfg.context_window = n;
-            cfg.context_window_explicit = true;
-        }
-    }
+    // turn is sized against the table's guess. Handed to the worker as its
+    // detection, never into the config.
+    let known_window = if cfg.pinned_context_window().is_none() {
+        api::context_window(&api::agent_http(), &cfg, &cfg.model)
+    } else {
+        None
+    };
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiEvent>();
-    let h = agent::spawn(cfg, messages, perm, session, ui_tx);
+    let h = agent::spawn(cfg, messages, perm, session, ui_tx, known_window);
     let (task_text, attached) = ui::expand_attachments(&task);
     let (images, img_names) = ui::extract_images(&task);
     let mut all = attached;

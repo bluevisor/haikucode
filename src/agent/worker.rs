@@ -14,12 +14,16 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
+/// `known_window`: the context window already looked up for `cfg`'s model
+/// (the one-shot does it before its first turn), else `None` to detect it in
+/// the background.
 pub fn spawn(
     cfg: Config,
     messages: Vec<Message>,
     perm_start: u8,
     session: Option<PathBuf>,
     ui: Sender<UiEvent>,
+    known_window: Option<u32>,
 ) -> Handles {
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let (appr_tx, appr_rx) = mpsc::channel::<ApprovalResponse>();
@@ -118,7 +122,10 @@ pub fn spawn(
         let _ = w.ui.send(UiEvent::SessionLabel(w.session_label()));
         w.ensure_oauth_fresh(); // keep a resumed subscription login authenticated
         w.refresh_balance(); // initial account balance for the status line
-        w.refresh_context_window(); // refine the ctx window from the provider
+        match known_window {
+            Some(n) => w.seed_context_window(n),
+            None => w.refresh_context_window(), // refine the ctx window from the provider
+        }
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 WorkerCmd::Quit => break,
@@ -329,8 +336,9 @@ pub fn spawn(
                     ) {
                         w.refresh_balance();
                     }
-                    // Another server may serve the same model id with another window.
-                    if matches!(&p, ConfigPatch::BaseUrl(_)) {
+                    // Another server may serve the same model id with another
+                    // window; a pinned (or unpinned) one changes what's in effect.
+                    if matches!(&p, ConfigPatch::BaseUrl(_) | ConfigPatch::ContextWindow(_)) {
                         w.refresh_context_window();
                     }
                     // Provider presets also switch the model; reflect it.

@@ -294,7 +294,7 @@ fn unmodeled_keys_are_carried_through_and_modeled_ones_are_not() {
     let mut full = Config::default();
     full.prices.insert("deepseek".into(), PriceList { price_in: 1.0, ..Default::default() });
     full.apply_patch(&ConfigPatch::ApiKey("k".into()));
-    full.apply_patch(&ConfigPatch::ContextWindow(1000));
+    full.apply_patch(&ConfigPatch::ContextWindow(std::num::NonZeroU32::new(1000)));
     full.statusline = vec!["git".into()];
     let out = full.to_disk_json();
     for k in out.as_object().unwrap().keys() {

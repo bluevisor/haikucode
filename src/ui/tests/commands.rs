@@ -571,3 +571,23 @@ fn the_max_tool_calls_row_refuses_a_typo() {
     assert_eq!(app.settings.max_steps(), 25, "kept");
     assert_eq!(rx.try_iter().count(), 1, "only the valid entry reached the worker");
 }
+
+/// The context-window row: a number pins it, auto (or 0) unpins it, a typo
+/// is refused. The window shown comes from the worker's announcement only.
+#[test]
+fn the_context_window_row_pins_unpins_and_refuses() {
+    use crate::ui::settings::context_window_setting;
+    use std::num::NonZeroU32;
+    assert_eq!(context_window_setting("64,000"), Some(NonZeroU32::new(64_000)));
+    assert_eq!(context_window_setting("auto"), Some(None));
+    assert_eq!(context_window_setting("0"), Some(None));
+    assert_eq!(context_window_setting("64k"), None);
+    let mut app = App::new(test_ui_config(), Vec::new());
+    let (h, rx) = test_handles();
+    app.commit_setting(9, "8192".into(), &h);
+    assert_eq!(app.settings.pinned_context_window(), Some(8192));
+    assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Patch(ConfigPatch::ContextWindow(Some(n)))) if n.get() == 8192));
+    app.commit_setting(9, "lots".into(), &h);
+    assert_eq!(app.settings.pinned_context_window(), Some(8192), "kept");
+    assert!(rx.try_recv().is_err());
+}

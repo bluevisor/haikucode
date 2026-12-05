@@ -26,7 +26,7 @@ fn patches_map_to_fields() {
     c.apply_patch(&ConfigPatch::Reasoning(Reasoning::High));
     c.apply_patch(&ConfigPatch::Permission(PermMode::Plan));
     c.apply_patch(&ConfigPatch::AutoCommit(false));
-    c.apply_patch(&ConfigPatch::ContextWindow(64000));
+    c.apply_patch(&ConfigPatch::ContextWindow(std::num::NonZeroU32::new(64000)));
     c.apply_patch(&ConfigPatch::MaxToolCalls(std::num::NonZeroU32::new(42)));
     assert_eq!(c.reasoning, "high");
     assert_eq!(c.permission, PermMode::Plan);
@@ -40,11 +40,12 @@ fn patches_map_to_fields() {
     c.key_from_env = true;
     c.apply_patch(&ConfigPatch::ApiKey("sk-x".into()));
     assert!(!c.key_from_env);
-    // Zero context window is clamped, not propagated.
-    c.apply_patch(&ConfigPatch::ContextWindow(0));
-    assert_eq!(c.model_context_window(), Some(1));
     // The pin is the model's, so it survives a reload (written under `models`).
-    assert_eq!(c.to_disk_json()["models"][&c.model]["context_window"], 1);
+    assert_eq!(c.to_disk_json()["models"][&c.model]["context_window"], 64000);
+    // Back to auto: the entry goes, and the window follows the model again.
+    c.apply_patch(&ConfigPatch::ContextWindow(None));
+    assert_eq!(c.model_context_window(), None);
+    assert_eq!(c.effective_context_window(), known_context_window(&c.model));
 }
 
 /// The cost counter follows the provider: switching presets takes their
@@ -279,14 +280,14 @@ fn per_model_context_windows() {
     assert_eq!(c.effective_context_window(), 64000);
     // /config pins the window on the active model, never globally, so
     // the next /model doesn't inherit it...
-    c.apply_patch(&ConfigPatch::ContextWindow(100_000));
-    assert_eq!((c.context_window, c.effective_context_window()), (64000, 100_000));
+    c.apply_patch(&ConfigPatch::ContextWindow(std::num::NonZeroU32::new(100_000)));
+    assert_eq!((c.context_window, c.effective_context_window()), (std::num::NonZeroU32::new(64000), 100_000));
     assert_eq!(c.models["deepseek-flash"].context_window, Some(100_000));
     // ...updating an existing entry under its stored spelling
     c.model = "gemma4-26b-a4b-qat".into();
-    c.apply_patch(&ConfigPatch::ContextWindow(65536));
+    c.apply_patch(&ConfigPatch::ContextWindow(std::num::NonZeroU32::new(65536)));
     assert_eq!(c.models["Gemma4-26B-A4B-QAT"].context_window, Some(65536));
-    assert_eq!(c.context_window, 64000);
+    assert_eq!(c.context_window, std::num::NonZeroU32::new(64000));
     // round-trips through the file as `models`; the legacy key isn't rewritten
     let json = c.to_disk_json();
     assert_eq!(json["models"]["Gemma4-26B-A4B-QAT"]["context_window"], 65536);
@@ -398,10 +399,11 @@ fn context_window_table_by_model() {
     assert_eq!(known_context_window("glm-4-flash"), 128_000);
     // Unknown models fall back to the conservative 128k, not the 1M default.
     assert_eq!(known_context_window("gpt-4o-mini"), 128_000);
-    // A fresh config auto-derives, and stays non-explicit so it keeps
-    // tracking the model and never gets written to disk.
+    // A fresh config auto-derives: nothing pinned, so it keeps tracking the
+    // model and never gets written to disk.
     let c = Config::default();
-    assert!(!c.context_window_explicit);
+    assert_eq!(c.pinned_context_window(), None);
+    assert!(c.to_disk_json().get("context_window").is_none());
 }
 
 #[test]
@@ -424,4 +426,22 @@ fn env_keys_are_provider_scoped() {
     }
     // Unknown/custom providers get only the explicit override.
     assert_eq!(key_env_vars("my-llm-box"), &["HAIKUCODE_API_KEY"]);
+}
+
+/// `"context_window": 0` used to pin 0, read as 1 token, so every turn
+/// compacted. 0 or absent is auto now: the pin, else what the provider
+/// advertised, else the table, and a detection never lands in the config.
+#[test]
+fn a_zero_context_window_is_auto_and_detection_ranks_below_a_pin() {
+    let mut c = Config::default();
+    c.absorb_disk(&serde_json::json!({"model": "deepseek-chat", "context_window": 0}));
+    assert_eq!(c.context_window, None);
+    assert_eq!(c.effective_context_window(), 128_000, "the table's window for the model");
+    assert_eq!(c.effective_context_window_with(Some(64_000)), 64_000, "a detected window beats the table");
+    assert_eq!(c.effective_context_window_with(Some(0)), 128_000, "a detected 0 is no detection");
+    c.absorb_disk(&serde_json::json!({"context_window": 200_000}));
+    assert_eq!(c.effective_context_window_with(Some(64_000)), 200_000, "the user's pin beats detection");
+    c.models.insert("deepseek-chat".into(), ModelSettings { context_window: Some(32_000), ..Default::default() });
+    assert_eq!(c.effective_context_window_with(Some(64_000)), 32_000, "the model's own entry beats the global pin");
+    assert!(c.to_disk_json()["context_window"] == 200_000);
 }

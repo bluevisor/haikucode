@@ -141,15 +141,12 @@ pub struct Config {
     pub auth_modes: BTreeMap<String, String>,
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// Model context window, for the ctx usage bar.
-    #[serde(default = "default_ctx")]
-    pub context_window: u32,
-    /// True when the user pinned context_window themselves (config.json key or
-    /// the `/config` panel). When false the window is auto-derived from the
-    /// model, so switching models picks up the right size; a user value is
-    /// never overwritten or rewritten to disk by auto-detection.
-    #[serde(skip)]
-    pub context_window_explicit: bool,
+    /// A context window the user pinned for every model (config.json's
+    /// `context_window`; 0 or absent is auto). Only the user's value lives
+    /// here — the window in effect is derived by `effective_context_window`,
+    /// and what the provider advertises stays with the worker.
+    #[serde(default)]
+    pub context_window: Option<std::num::NonZeroU32>,
     /// Per-model overrides (`models` in config.json), keyed by model id:
     /// context window, temperature and prices. The active model's entry wins
     /// over the global and per-provider values, so one config can mix a 128k
@@ -324,10 +321,6 @@ pub const AUTO_STEPS: usize = 500;
 fn default_theme() -> String {
     "HaikuOS".to_string()
 }
-fn default_ctx() -> u32 {
-    // Matches the default model, DeepSeek v4 Flash (1M-token context window).
-    1_000_000
-}
 
 // DeepSeek Flash (`deepseek-flash`, V4.1) off-peak list, USD per 1M tokens.
 // Since 2026-08-16 DeepSeek charges double during peak hours (01:00-04:00 and
@@ -496,8 +489,7 @@ impl Default for Config {
             oauth: BTreeMap::new(),
             auth_modes: BTreeMap::new(),
             theme: default_theme(),
-            context_window: default_ctx(),
-            context_window_explicit: false,
+            context_window: None,
             models: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             auto_commit: true,

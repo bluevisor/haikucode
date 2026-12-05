@@ -243,7 +243,7 @@ pub(super) fn run_tui(
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiEvent>();
     // Wire up sudo askpass before the worker exists (it mutates process env).
     askpass::setup(ui_tx.clone());
-    let h = agent::spawn(cfg, messages, perm_start, Some(session), ui_tx);
+    let h = agent::spawn(cfg, messages, perm_start, Some(session), ui_tx, None);
 
     let mut terminal = match ui::setup_terminal() {
         Ok(t) => t,

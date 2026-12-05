@@ -1,5 +1,15 @@
 use super::*;
 
+/// The `/config` context-window entry: "auto" (or blank, or 0) unpins it, a
+/// positive number of tokens pins it; anything else is refused (`None`).
+pub(super) fn context_window_setting(s: &str) -> Option<Option<std::num::NonZeroU32>> {
+    let s = s.trim().replace(['_', ','], "");
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Some(None);
+    }
+    s.parse::<u32>().ok().map(std::num::NonZeroU32::new)
+}
+
 /// The `/config` max-tool-calls entry: "auto" (or blank, or 0) is no limit
 /// of the user's own, a positive number of rounds is one; anything else is
 /// refused (`None`) rather than read as auto.
@@ -172,13 +182,12 @@ impl App {
                 let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::ApiKey(val)));
             }
             9 => {
-                let Ok(v) = val.trim().replace(['_', ','], "").parse::<u32>().map(|n| n.max(1)) else {
-                    self.push(Kind::ErrorK, format!("context window must be a number of tokens; kept {}", self.ctx_limit));
+                let Some(v) = context_window_setting(&val) else {
+                    self.push(Kind::ErrorK, format!("context window must be a number of tokens or auto; kept {}", self.ctx_limit));
                     return;
                 };
-                self.settings.set_context_window(v);
-                self.ctx_limit = v;
-                let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::ContextWindow(v)));
+                // The worker announces the window now in effect (ContextLimit).
+                self.patch(ConfigPatch::ContextWindow(v), h);
             }
             10 => {
                 // A typo used to parse as 0, which silently meant "auto".
