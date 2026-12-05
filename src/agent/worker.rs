@@ -2,6 +2,7 @@
 
 use super::compact::estimate_tokens;
 use super::session::system_prefix_len;
+use super::turn::suggestion_window;
 use super::{repair_orphans, spend, ApprovalResponse, GenerationStats, Handles, Shared, UiEvent, Worker, WorkerCmd, SESSION_START_TAG};
 use crate::api::{self, Message};
 use crate::config::{Config, ConfigPatch};
@@ -402,17 +403,8 @@ pub fn spawn(
                         // Only send the last few turns (system prefix + ~6 most recent
                         // messages), plus the suggestion prompt as a user message.
                         let mut suggest_msgs: Vec<Message> = w.messages[..w.system_len].to_vec();
-                        // Pick a window start no earlier than ~6 messages back, then
-                        // skip any leading orphaned `tool` results: an OpenAI-style
-                        // `tool` message with no preceding `tool_calls` inside the
-                        // window makes the API reject the whole request with a 400
-                        // (silently dropped below), so no suggestion would ever show.
-                        let n = w.messages.len();
-                        let mut start = n.saturating_sub(6).max(w.system_len);
-                        while start < n && w.messages[start].role == "tool" {
-                            start += 1;
-                        }
-                        suggest_msgs.extend(w.messages[start..].iter().cloned());
+                        let window = suggestion_window(&w.messages, w.system_len, 6);
+                        suggest_msgs.extend(w.messages[window].iter().cloned());
                         suggest_msgs.push(Message::user(
                             "Based on the conversation above, suggest ONE short follow-up \
                              prompt the user might want to ask next. Reply with ONLY the \
