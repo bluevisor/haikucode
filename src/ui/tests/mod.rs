@@ -57,8 +57,8 @@ fn test_handles() -> (Handles, std::sync::mpsc::Receiver<WorkerCmd>) {
     (h, cmd_rx)
 }
 
-/// A `UiConfig` with test-sized numbers; `price_*` are zeroed so costs are
-/// deterministic unless a test sets them.
+/// A `UiConfig` with test-sized numbers. Prices come from `settings` (the
+/// default provider's built-in list) unless a test sets `settings.prices`.
 fn test_ui_config() -> UiConfig {
     use std::sync::atomic::AtomicU8;
     use std::sync::Arc;
@@ -68,11 +68,6 @@ fn test_ui_config() -> UiConfig {
         theme: "Rainbow".into(),
         ascii: false,
         ctx_limit: 128_000,
-        price_in: 0.0,
-        price_out: 0.0,
-        price_cached_in: None,
-        price_currency: crate::money::Currency::default(),
-        cost_known: true,
         perm: Arc::new(AtomicU8::new(0)),
         settings: crate::config::Config::default(),
     }

@@ -115,9 +115,8 @@ impl App {
             // provider's price list: cycling it relabels the cost, it doesn't
             // convert, and it patches that provider's list (not a global one).
             11 => {
-                let code = money::cycle_code(&self.settings.price_currency, dir);
+                let code = money::cycle_code(&self.settings.price_currency(), dir);
                 self.patch(ConfigPatch::PriceCurrency(code), h);
-                self.sync_prices();
             }
             _ => {}
         }
@@ -459,10 +458,11 @@ impl App {
                 // Cycled off USD while the active provider still runs the
                 // built-in (USD-quoted) list: the prices are relabelled, not
                 // converted, so say where the real ones go.
-                if s.price_currency != "USD" && !s.prices.contains_key(&s.provider) {
-                    format!("{} (built-in list is still USD: set prices.{} in config.json)", s.price_currency, s.provider)
+                let currency = s.price_currency();
+                if currency != "USD" && !s.prices.contains_key(&s.provider) {
+                    format!("{currency} (built-in list is still USD: set prices.{} in config.json)", s.provider)
                 } else {
-                    s.price_currency.clone()
+                    currency
                 }
             }
             _ => String::new(),

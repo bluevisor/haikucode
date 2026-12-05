@@ -476,12 +476,21 @@ impl App {
     /// the active server's price is unknown (a custom provider without a
     /// price list) — the cost readout is hidden.
     pub(super) fn session_cost(&self) -> Option<f64> {
-        let live = self.cost_known.then(|| self.unbanked().cost(self.price_in, self.price_cached_in.unwrap_or(self.price_in * 0.1), self.price_out));
+        let live = self
+            .settings
+            .effective_price_list()
+            .map(|p| self.unbanked().cost(p.price_in, p.price_cached(), p.price_out));
         match live {
             Some(c) => Some(self.banked_cost + c),
             // Priced spend from earlier stays visible on an unpriced server.
             None => (self.banked_cost > 0.0).then_some(self.banked_cost),
         }
+    }
+
+    /// The unit the cost readout is quoted in (the effective price list's);
+    /// the account balance carries its own.
+    pub(super) fn price_currency(&self) -> money::Currency {
+        money::Currency::parse(&self.settings.price_currency())
     }
 
     /// Tokens spent since the last bank (see `banked_cost`).
@@ -527,7 +536,7 @@ impl App {
         let tokens = self.sess_prompt + self.sess_completion;
         // A custom server without a price list: the cost is hidden.
         let cost = match self.session_cost() {
-            Some(c) => format!(" · {}", money::fmt_cost_tagged(c, &self.price_currency)),
+            Some(c) => format!(" · {}", money::fmt_cost_tagged(c, &self.price_currency())),
             None => String::new(),
         };
         let mut v = vec![format!(

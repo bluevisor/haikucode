@@ -6,7 +6,7 @@ use crate::agent::{UiEvent, WorkerCmd};
 use crate::api::Message;
 use crate::config::Config;
 use crate::system_prompt;
-use crate::{agent, api, askpass, commands, config, money, sessions, sysinfo, tools, ui};
+use crate::{agent, api, askpass, commands, config, sessions, sysinfo, tools, ui};
 use std::io::{Read, Write};
 
 /// The conversation to start with and the session file it saves to: a
@@ -241,13 +241,6 @@ pub(super) fn run_tui(
     let ui_cfg_model = cfg.model.clone();
     let ui_cfg_theme = cfg.theme.clone();
     let ctx_limit = cfg.effective_context_window();
-    let price_in = cfg.price_in;
-    let price_out = cfg.price_out;
-    let price_cached_in = cfg.price_cached_in;
-    let price_currency = money::Currency::parse(&cfg.price_currency);
-    // A custom server without a price list has no known cost: the readout is
-    // hidden rather than priced at a guess.
-    let cost_known = cfg.effective_price_list().is_some();
     let settings = cfg.clone();
     let perm_start = start_perm(&cfg, auto);
 
@@ -270,11 +263,6 @@ pub(super) fn run_tui(
             theme: ui_cfg_theme,
             ascii: console,
             ctx_limit,
-            price_in,
-            price_out,
-            price_cached_in,
-            price_currency,
-            cost_known,
             perm: h.shared.perm.clone(),
             settings,
         },

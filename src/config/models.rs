@@ -63,25 +63,14 @@ impl Config {
         Some(p)
     }
 
-    /// Re-derive the single top-level `price_*` fields from the effective
-    /// list (provider + model overrides), so they always mirror it. Without
-    /// one they're zeroed (and the cost readout is hidden). Call on every
-    /// provider *and* model switch.
-    pub fn sync_prices(&mut self) {
-        match self.effective_price_list() {
-            Some(p) => {
-                self.price_in = p.price_in;
-                self.price_out = p.price_out;
-                self.price_cached_in = p.price_cached_in;
-                self.price_currency = p.price_currency;
-            }
-            None => {
-                self.price_in = 0.0;
-                self.price_out = 0.0;
-                self.price_cached_in = None;
-                self.price_currency = default_price_currency();
-            }
-        }
+    /// The currency the cost readout is quoted in (ISO 4217): the effective
+    /// list's, else USD. DeepSeek bills China-region accounts in CNY while
+    /// its published lists are USD, so a CNY list keeps the readout in the
+    /// account balance's units.
+    pub fn price_currency(&self) -> String {
+        self.effective_price_list()
+            .map(|p| p.price_currency)
+            .unwrap_or_else(default_price_currency)
     }
 
     /// Update only the model field on disk, preserving the rest of the file.

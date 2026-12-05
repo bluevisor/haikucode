@@ -22,7 +22,7 @@ impl Worker {
                 // An account billed in another currency (DeepSeek's China
                 // region is CNY) shows in the status line's currency at the
                 // day's rate; unconverted (and tagged) if the rate is missing.
-                let want = crate::money::Currency::parse(&cfg.price_currency);
+                let want = crate::money::Currency::parse(&cfg.price_currency());
                 let b = if b.currency == want {
                     b
                 } else {

@@ -95,22 +95,20 @@ impl Config {
                 }
             }
         }
-        if let Some(n) = v.get("price_in").and_then(|x| x.as_f64()) {
-            cfg.price_in = n;
-        }
-        if let Some(n) = v.get("price_out").and_then(|x| x.as_f64()) {
-            cfg.price_out = n;
-        }
-        if let Some(s) = v.get("price_currency").and_then(|x| x.as_str()) {
-            let s = s.trim().to_ascii_uppercase();
-            // An empty or junk value keeps the documented default rather
-            // than producing a unitless (or bogus-symbol) readout.
-            cfg.price_currency = if s.is_empty() {
-                default_price_currency()
-            } else {
-                s
-            };
-        }
+        // Legacy: one top-level price list (`price_in`, `price_out`,
+        // `price_currency`, `price_cached_in`). Read into a local and folded
+        // into `prices` below — never kept as a second copy of the price.
+        let legacy_price = |key: &str| v.get(key).and_then(|x| x.as_f64());
+        let legacy_in = legacy_price("price_in");
+        let legacy_out = legacy_price("price_out");
+        let legacy_cached = legacy_price("price_cached_in");
+        // An empty value keeps the documented default rather than producing
+        // a unitless readout.
+        let legacy_currency = v
+            .get("price_currency")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
         if let Some(m) = v.get("mcp_servers") {
             let mut broken = false;
             if let Some(obj) = m.as_object() {
@@ -188,9 +186,6 @@ impl Config {
             let provider = cfg.provider.clone();
             cfg.apis.entry(provider).or_insert_with(|| a.to_string());
         }
-        if let Some(p) = v.get("price_cached_in").and_then(|x| x.as_f64()) {
-            cfg.price_cached_in = Some(p);
-        }
         // Per-provider price lists (the cost counter follows the provider).
         // One malformed entry must not take its siblings with it; the raw
         // block goes to `extra` so a rewrite keeps it verbatim.
@@ -237,18 +232,19 @@ impl Config {
         // Legacy: the single top-level price list belonged to the provider
         // active when it was written. Fold it into the per-provider map so
         // switching providers and back keeps it.
+        let legacy = PriceList {
+            price_in: legacy_in.unwrap_or_else(default_price_in),
+            price_out: legacy_out.unwrap_or_else(default_price_out),
+            price_cached_in: legacy_cached,
+            price_currency: legacy_currency.unwrap_or_else(default_price_currency),
+        };
         if !cfg.prices.contains_key(&cfg.provider)
-            && (cfg.price_in != default_price_in()
-                || cfg.price_out != default_price_out()
-                || cfg.price_currency != default_price_currency()
-                || cfg.price_cached_in.is_some())
+            && (legacy.price_in != default_price_in()
+                || legacy.price_out != default_price_out()
+                || legacy.price_currency != default_price_currency()
+                || legacy.price_cached_in.is_some())
         {
-            let mut list = PriceList {
-                price_in: cfg.price_in,
-                price_out: cfg.price_out,
-                price_cached_in: cfg.price_cached_in,
-                price_currency: cfg.price_currency.clone(),
-            };
+            let mut list = legacy;
             // Legacy files predate the per-provider cache price: keep the
             // built-in one (e.g. DeepSeek's 0.003 cache-hit price).
             if list.price_cached_in.is_none() {
@@ -284,8 +280,6 @@ impl Config {
         // Resolve the effective key from the per-provider map.
         cfg.resolve_key();
         cfg.sync_auth_mode();
-        // The top-level price fields mirror the active provider's list.
-        cfg.sync_prices();
         cfg
     }
 
@@ -385,7 +379,8 @@ impl Config {
         if !models.is_empty() {
             json["models"] = serde_json::to_value(&models).unwrap_or_default();
         }
-        // The top-level price fields mirror the active provider's list (not a
+        // The legacy top-level price fields, for older haikucode versions that
+        // read only these: derived from the active provider's list (not a
         // model override, which lives in `models` and would otherwise be
         // folded into the provider's list on the next load). Skip them when
         // the provider has no list (a custom server with a hidden cost) so a

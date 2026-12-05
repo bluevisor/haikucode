@@ -121,9 +121,9 @@ impl App {
                 self.mode = Mode::Select;
             }
             UiEvent::ModelChanged(m) => {
+                self.bank_cost(); // a model can carry its own prices
                 self.settings.model = m.clone();
                 self.settings.sync_active_custom();
-                self.sync_prices(); // a model can carry its own prices
                 self.model_info = m;
             }
             UiEvent::Usage(s) => {

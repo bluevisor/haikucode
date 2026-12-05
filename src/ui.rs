@@ -249,15 +249,6 @@ pub struct App {
     // Claude-style status data:
     perm: std::sync::Arc<std::sync::atomic::AtomicU8>,
     ctx_limit: u32,
-    price_in: f64,
-    price_out: f64,
-    /// Price per 1M cached input tokens for the active provider's list.
-    price_cached_in: Option<f64>,
-    /// Unit the prices above are quoted in; the account balance carries its own.
-    price_currency: money::Currency,
-    /// False when the active server's price is unknown (a custom provider
-    /// without a price list): the cost readout is hidden.
-    cost_known: bool,
     last_prompt_tokens: u32,
     sess_prompt: u64,
     sess_completion: u64,
@@ -463,11 +454,6 @@ impl App {
             tver: 0,
             perm: cfg.perm,
             ctx_limit: cfg.ctx_limit.max(1),
-            price_in: cfg.price_in,
-            price_out: cfg.price_out,
-            price_cached_in: cfg.price_cached_in,
-            price_currency: cfg.price_currency.clone(),
-            cost_known: cfg.cost_known,
             last_prompt_tokens: 0,
             sess_prompt: 0,
             sess_completion: 0,

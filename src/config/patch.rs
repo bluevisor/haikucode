@@ -29,7 +29,7 @@ pub enum ConfigPatch {
     SignedIn { provider: String, token: OAuthToken },
     /// Forget a provider's subscription login (back to its API key).
     SignOut(String),
-    /// ISO code the price list is quoted in (see `Config::price_currency`).
+    /// ISO code the price list is quoted in (see `Config::price_currency()`).
     PriceCurrency(String),
 }
 
@@ -47,9 +47,6 @@ impl Config {
                 // sign-in method.
                 self.resolve_key();
                 self.sync_auth_mode();
-                // The cost counter follows the provider: its price list (the
-                // user-set one, else the built-in table, else hidden).
-                self.sync_prices();
             }
             ConfigPatch::AddProvider(cp) => {
                 self.custom_providers.retain(|c| c.name != cp.name);
@@ -120,7 +117,6 @@ impl Config {
                     list.price_currency = c;
                     self.prices.insert(self.provider.clone(), list);
                 }
-                self.sync_prices();
             }
         }
     }

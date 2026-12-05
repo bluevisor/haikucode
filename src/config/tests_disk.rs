@@ -107,7 +107,7 @@ fn a_wizard_custom_provider_joins_the_list_on_load() {
 fn price_currency_is_normalized_and_persisted_only_when_set() {
     let mut c = Config::default();
     assert_eq!(
-        c.price_currency, "USD",
+        c.price_currency(), "USD",
         "prices are quoted in USD by default"
     );
     assert!(
@@ -116,13 +116,13 @@ fn price_currency_is_normalized_and_persisted_only_when_set() {
     );
 
     c.apply_patch(&ConfigPatch::PriceCurrency("cny".into()));
-    assert_eq!(c.price_currency, "CNY", "case is normalized on the way in");
+    assert_eq!(c.price_currency(), "CNY", "case is normalized on the way in");
     assert_eq!(c.to_disk_json()["price_currency"], "CNY");
 
     // A blank entry falls back to the documented default rather than
     // leaving the status line with no unit at all.
     c.apply_patch(&ConfigPatch::PriceCurrency("   ".into()));
-    assert_eq!(c.price_currency, "USD");
+    assert_eq!(c.price_currency(), "USD");
     assert!(c.to_disk_json().get("price_currency").is_none());
 }
 

@@ -422,7 +422,7 @@ impl App {
         let aligned = self
             .balance
             .as_ref()
-            .map(|b| b.currency == self.price_currency)
+            .map(|b| b.currency == self.price_currency())
             .unwrap_or(true);
         let tokens = self.sess_prompt + self.sess_completion;
         match id {
@@ -438,10 +438,11 @@ impl App {
                 let Some(cost) = self.session_cost() else {
                     return Vec::new();
                 };
+                let currency = self.price_currency();
                 let cost = if aligned {
-                    money::fmt_cost(cost, &self.price_currency)
+                    money::fmt_cost(cost, &currency)
                 } else {
-                    money::fmt_cost_tagged(cost, &self.price_currency)
+                    money::fmt_cost_tagged(cost, &currency)
                 };
                 vec![Span::styled(cost, gray)]
             }

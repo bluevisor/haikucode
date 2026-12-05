@@ -232,7 +232,7 @@ fn a_balance_in_another_currency_is_shown_without_a_nudge() {
     app.handle_event(UiEvent::Balance(bal("CNY")), &h);
     assert_eq!(app.transcript.len(), before, "no notice");
     assert_eq!(app.balance.as_ref().unwrap().render(), "¥135.70");
-    assert_eq!(app.price_currency.code, "USD", "prices stay USD");
+    assert_eq!(app.price_currency().code, "USD", "prices stay USD");
 }
 
 #[test]
@@ -260,24 +260,24 @@ fn switching_providers_drops_the_old_balance_and_the_ctx_row_shows_the_live_wind
 fn the_config_panel_can_switch_the_price_currency() {
     let (mut app, _h, _cmd_rx) = select_app(&["m0"]);
     app.mode = Mode::Idle;
-    app.settings.price_currency = "USD".into();
+    assert_eq!(app.settings.price_currency(), "USD");
     let (h2, cmd_rx2) = test_handles();
     let row = crate::ui::types::SETTING_ROWS.iter().position(|&r| r == 11).unwrap();
 
     app.activate_setting(row, 1, &h2);
-    assert_eq!((app.price_currency.code.as_str(), app.settings.price_currency.as_str()), ("CNY", "CNY"));
+    assert_eq!((app.price_currency().code, app.settings.price_currency()), ("CNY".to_string(), "CNY".to_string()));
     assert!(
         matches!(cmd_rx2.try_recv(), Ok(WorkerCmd::Patch(ConfigPatch::PriceCurrency(c))) if c == "CNY"),
         "the worker is told so the balance preference follows"
     );
     app.activate_setting(row, -1, &h2);
-    assert_eq!(app.settings.price_currency, "USD");
+    assert_eq!(app.settings.price_currency(), "USD");
     app.activate_setting(row, -1, &h2);
-    assert_eq!(app.settings.price_currency, "CHF", "the list wraps");
+    assert_eq!(app.settings.price_currency(), "CHF", "the list wraps");
     // A hand-edited code that isn't on the list restarts at USD.
-    app.settings.price_currency = "XYZ".into();
+    set_prices(&mut app, "XYZ", 0.14, 0.28);
     app.activate_setting(row, 1, &h2);
-    assert_eq!(app.settings.price_currency, "USD");
+    assert_eq!(app.settings.price_currency(), "USD");
 }
 
 /// The cost counter follows the provider for new spend only: tokens spent
@@ -291,10 +291,8 @@ fn the_cost_counter_follows_the_provider() {
     let (mut app, _h, _cmd_rx) = select_app(&["m0"]);
     app.mode = Mode::Idle;
     let (h, _cmd_rx) = test_handles();
-    // test_ui_config zeros the prices; take the default provider's list.
-    app.sync_prices();
     app.add_spent(crate::money::Spent { prompt: 100_000, completion: 50_000, ..Default::default() });
-    assert!(app.cost_known);
+    assert!(app.settings.effective_price_list().is_some());
     let deepseek_cost = app.session_cost().unwrap();
     assert!(deepseek_cost > 0.0);
 
@@ -304,7 +302,7 @@ fn the_cost_counter_follows_the_provider() {
         "claude-opus-5-5".into(),
         &h,
     );
-    assert!(app.cost_known);
+    assert!(app.settings.effective_price_list().is_some());
     assert!(
         (app.session_cost().unwrap() - deepseek_cost).abs() < 1e-9,
         "switching doesn't re-price what was spent on DeepSeek"
@@ -321,7 +319,7 @@ fn the_cost_counter_follows_the_provider() {
         "qwen3".into(),
         &h,
     );
-    assert!(!app.cost_known, "a custom server has no known price");
+    assert!(app.settings.effective_price_list().is_none(), "a custom server has no known price");
     // What was already spent stays; spend here adds nothing to it.
     app.add_spent(crate::money::Spent { prompt: 100_000, ..Default::default() });
     assert!((app.session_cost().unwrap() - before_local).abs() < 1e-9);
@@ -339,6 +337,25 @@ fn the_cost_counter_follows_the_provider() {
     let screen = draw(&mut app, &mut term);
     assert!(screen.contains("150.0k tok"), "tokens stay on the line:\n{screen}");
     assert!(!screen.contains('$'), "no cost figure:\n{screen}");
+}
+
+/// A model with its own price reprices new spend the moment the worker
+/// reports the switch; what was spent before keeps the old price. Nothing
+/// has to be re-synced: the readout derives from `settings` each time.
+#[test]
+fn a_model_switch_reprices_only_new_spend() {
+    let (mut app, h) = scrollable_app();
+    set_prices(&mut app, "USD", 1.0, 1.0);
+    app.settings.models.insert(
+        "pricey".into(),
+        crate::config::ModelSettings { price_in: Some(10.0), price_out: Some(10.0), ..Default::default() },
+    );
+    app.add_spent(crate::money::Spent { prompt: 1_000_000, ..Default::default() });
+    assert!((app.session_cost().unwrap() - 1.0).abs() < 1e-9);
+    app.handle_event(UiEvent::ModelChanged("pricey".into()), &h);
+    assert!((app.session_cost().unwrap() - 1.0).abs() < 1e-9, "old spend keeps its price");
+    app.add_spent(crate::money::Spent { prompt: 1_000_000, ..Default::default() });
+    assert!((app.session_cost().unwrap() - 11.0).abs() < 1e-9, "new spend is at the model's price");
 }
 
 /// Enter on the api key row opens an empty field; saving it empty used to
@@ -374,6 +391,15 @@ fn the_config_row_being_edited_shows_what_is_typed() {
     assert!(!screen.contains("sk-secret") && screen.contains("•••••••••"), "{screen}");
 }
 
+/// Give the active provider a user price list (per 1M tokens).
+fn set_prices(app: &mut App, currency: &str, price_in: f64, price_out: f64) {
+    let provider = app.settings.provider.clone();
+    app.settings.prices.insert(
+        provider,
+        crate::config::PriceList { price_in, price_out, price_cached_in: None, price_currency: currency.into() },
+    );
+}
+
 /// The status line's two money readouts, as drawn. This is the bug being
 /// guarded: a hardcoded `$` on the cost while the balance rendered as `¥`.
 #[test]
@@ -381,7 +407,6 @@ fn status_line_money_readouts_never_mix_currencies_silently() {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    let cny = crate::money::Currency::parse("cny");
     let bal = |code: &str, amount: &str| crate::money::Balance {
         amount: amount.into(),
         currency: crate::money::Currency::parse(code),
@@ -392,8 +417,7 @@ fn status_line_money_readouts_never_mix_currencies_silently() {
     // list: both figures must carry their ISO code, because a `$0.0300`
     // next to `¥135.70` looks comparable and isn't.
     let mut app = App::new(test_ui_config(), Vec::new());
-    app.price_in = 0.14;
-    app.price_out = 0.28;
+    set_prices(&mut app, "USD", 0.14, 0.28);
     app.sess_prompt = 100_000;
     app.sess_completion = 50_000;
     app.balance = Some(bal("CNY", "135.70"));
@@ -410,9 +434,7 @@ fn status_line_money_readouts_never_mix_currencies_silently() {
 
     // Set the price currency to CNY (and use DeepSeek's CNY list) and the
     // readouts line up in one currency, with no tags.
-    app.price_currency = cny.clone();
-    app.price_in = 1.0;
-    app.price_out = 2.0;
+    set_prices(&mut app, "CNY", 1.0, 2.0);
     let screen = draw(&mut app, &mut term);
     assert!(
         screen.contains("¥0.20 · 150.0k tok"),
@@ -423,9 +445,7 @@ fn status_line_money_readouts_never_mix_currencies_silently() {
 
     // A USD account with the default prices reads plainly, as before: no
     // currency tags, because there is nothing to disambiguate.
-    app.price_currency = crate::money::Currency::default();
-    app.price_in = 0.14;
-    app.price_out = 0.28;
+    set_prices(&mut app, "USD", 0.14, 0.28);
     app.balance = Some(bal("USD", "12.34"));
     let screen = draw(&mut app, &mut term);
     assert!(screen.contains("$0.03 · 150.0k tok"), "cost:\n{screen}");

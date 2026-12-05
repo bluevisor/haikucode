@@ -151,20 +151,6 @@ pub struct Config {
     /// local server, an 8k one and a 1M hosted model, each priced right.
     #[serde(default)]
     pub models: BTreeMap<String, ModelSettings>,
-    /// USD per 1M tokens, for the session cost readout. Mirrors the active
-    /// provider's price list (re-derived on load and every provider switch);
-    /// the per-provider store is `prices`, with `PRICES` as the built-in
-    /// fallback (DeepSeek defaults).
-    #[serde(default = "default_price_in")]
-    pub price_in: f64,
-    #[serde(default = "default_price_out")]
-    pub price_out: f64,
-    /// Currency `price_in`/`price_out` are quoted in (ISO 4217). DeepSeek bills
-    /// China-region accounts in CNY while its published price lists are USD, so
-    /// this exists to keep the cost readout in the same units as the account
-    /// balance: set it to `CNY` together with the CNY price list.
-    #[serde(default = "default_price_currency")]
-    pub price_currency: String,
     /// MCP servers to launch, keyed by name (advertised as mcp__<name>__<tool>).
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -210,10 +196,6 @@ pub struct Config {
     /// it was written.
     #[serde(default)]
     pub apis: BTreeMap<String, String>,
-    /// Price per 1M cached (cache-hit) input tokens. Unset: a tenth of
-    /// `price_in`, the usual cache-read discount (see `PriceList::price_cached`).
-    #[serde(default)]
-    pub price_cached_in: Option<f64>,
     /// True when the current provider's key came from the environment; we never
     /// persist it then.
     #[serde(skip)]
@@ -410,9 +392,6 @@ impl Default for Config {
             context_window: default_ctx(),
             context_window_explicit: false,
             models: BTreeMap::new(),
-            price_in: default_price_in(),
-            price_out: default_price_out(),
-            price_currency: default_price_currency(),
             mcp_servers: BTreeMap::new(),
             auto_commit: true,
             show_thinking: false,
@@ -423,7 +402,6 @@ impl Default for Config {
             temperature: None,
             reasoning: default_reasoning(),
             apis: BTreeMap::new(),
-            price_cached_in: None,
             key_from_env: false,
             custom_providers: Vec::new(),
             presets: BTreeMap::new(),

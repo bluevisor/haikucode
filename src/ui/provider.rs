@@ -605,6 +605,7 @@ impl App {
 
     /// Make `provider` active with its address and model, and its saved key.
     pub(super) fn switch_provider(&mut self, provider: String, base_url: String, model: String, h: &Handles) {
+        self.bank_cost(); // spend so far keeps the old provider's price
         self.balance = None; // the old account's; the worker fetches the new one
         self.settings.sync_active_custom(); // remember what the old provider was on
         self.settings.provider = provider.clone();
@@ -613,29 +614,13 @@ impl App {
         self.model_info = model.clone();
         self.settings.resolve_key();
         self.settings.sync_auth_mode();
-        self.sync_prices(); // the cost counter follows the provider
         let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::Provider { provider, base_url, model }));
     }
 
-    /// The cost counter follows the active provider: take its price list (the
-    /// user-set one, else the built-in table) or hide the cost (a custom
-    /// server with no known price).
-    pub(super) fn sync_prices(&mut self) {
-        self.bank_cost();
-        match self.settings.effective_price_list() {
-            Some(p) => {
-                self.price_in = p.price_in;
-                self.price_out = p.price_out;
-                self.price_cached_in = p.price_cached_in;
-                self.price_currency = money::Currency::parse(&p.price_currency);
-                self.cost_known = true;
-            }
-            None => self.cost_known = false,
-        }
-    }
-
     /// Apply a settings change here and in the worker (which saves it).
+    /// Spend so far is banked first: a patch can change the price list.
     pub(super) fn patch(&mut self, p: ConfigPatch, h: &Handles) {
+        self.bank_cost();
         self.settings.apply_patch(&p);
         let _ = h.cmd_tx.send(WorkerCmd::Patch(p));
     }

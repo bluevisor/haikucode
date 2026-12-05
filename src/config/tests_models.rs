@@ -47,7 +47,7 @@ fn patches_map_to_fields() {
 
 /// The cost counter follows the provider: switching presets takes their
 /// built-in price lists with them; a custom server without a list has no
-/// known cost (and the top-level mirror zeros out).
+/// known cost.
 #[test]
 fn the_price_list_follows_the_active_provider() {
     let mut c = Config::default();
@@ -71,8 +71,6 @@ fn the_price_list_follows_the_active_provider() {
     });
     let a = c.price_list().unwrap();
     assert!((a.price_in - 15.0).abs() < 1e-9 && (a.price_out - 75.0).abs() < 1e-9);
-    // The top-level fields mirror the active provider's list.
-    assert!((c.price_in - 15.0).abs() < 1e-9 && (c.price_out - 75.0).abs() < 1e-9);
 
     c.apply_patch(&ConfigPatch::Provider {
         provider: "mylocal".into(),
@@ -80,7 +78,7 @@ fn the_price_list_follows_the_active_provider() {
         model: "qwen3".into(),
     });
     assert!(c.price_list().is_none(), "a custom server has no known price");
-    assert_eq!(c.price_in, 0.0, "the mirror zeros out");
+    assert_eq!(c.price_currency(), "USD", "an unknown price still has a unit");
 
     c.apply_patch(&ConfigPatch::Provider {
         provider: "anthropic".into(),
@@ -104,9 +102,8 @@ fn a_user_price_list_overrides_the_table_and_survives_a_round_trip() {
             price_currency: "CNY".into(),
         },
     );
-    c.sync_prices();
     assert_eq!(c.price_list().unwrap().price_currency, "CNY");
-    assert_eq!(c.price_currency, "CNY", "the mirror follows the user's list");
+    assert_eq!(c.price_currency(), "CNY", "the readout's unit is the user's list's");
 
     c.apply_patch(&ConfigPatch::Provider {
         provider: "openai".into(),
@@ -137,7 +134,6 @@ fn a_legacy_top_level_price_list_folds_into_the_active_provider() {
     });
     let mut c = Config::default();
     c.absorb_disk(&v);
-    c.sync_prices();
     let list = c.price_list().unwrap();
     assert!((list.price_in - 1.0).abs() < 1e-9 && list.price_currency == "CNY");
     assert!((list.price_cached() - DEEPSEEK_CACHE_HIT_PRICE).abs() < 1e-9, "the built-in cache-hit price carries over");
@@ -156,7 +152,7 @@ fn a_legacy_top_level_price_list_folds_into_the_active_provider() {
 }
 
 /// A custom server without a price list stays hidden across save/reload:
-/// the zeroed top-level mirror must not be written as a user price list.
+/// no legacy top-level price may be written that reloads as a user list.
 #[test]
 fn a_custom_provider_without_a_list_keeps_its_cost_hidden() {
     let mut c = Config::default();
@@ -176,9 +172,8 @@ fn a_custom_provider_without_a_list_keeps_its_cost_hidden() {
 
     let mut back = Config::default();
     back.absorb_disk(&json);
-    back.sync_prices();
     assert!(back.price_list().is_none(), "still hidden after a round trip");
-    assert_eq!(back.price_in, 0.0);
+    assert!(back.effective_price_list().is_none());
 }
 
 #[test]
@@ -282,13 +277,12 @@ fn per_model_temperature_and_prices_follow_the_model() {
     });
     let mut c = Config::default();
     c.absorb_disk(&v);
-    c.sync_prices();
     assert_eq!(c.temperature(), Some(0.9));
     let p = c.effective_price_list().unwrap();
     assert_eq!((p.price_in, p.price_out), (1.0, 5.0));
     assert_eq!(p.price_cached_in, built_in_prices("anthropic").unwrap().price_cached_in, "unset fields come from the provider");
-    assert_eq!(c.price_in, 1.0, "the mirror fields follow the model");
-    // the provider's own list is untouched, and that's what the file mirrors
+    // the provider's own list is untouched, and that's what the file's
+    // legacy top-level fields carry
     assert_eq!(c.price_list().unwrap().price_in, 15.0);
     let json = c.to_disk_json();
     assert_eq!(json["price_in"], 15.0, "{json}");
@@ -297,8 +291,7 @@ fn per_model_temperature_and_prices_follow_the_model() {
     assert_eq!(back.price_list().unwrap().price_in, 15.0, "a model's price never leaks into the provider's list");
     // another model on the same provider: provider prices, global temperature
     c.model = "claude-opus".into();
-    c.sync_prices();
-    assert_eq!((c.price_in, c.temperature()), (15.0, Some(0.5)));
+    assert_eq!((c.effective_price_list().map(|p| p.price_in), c.temperature()), (Some(15.0), Some(0.5)));
     // a custom server without a list still gets a cost readout for a priced model
     c.provider = "box".into();
     c.model = "local-gemma".into();

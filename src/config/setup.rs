@@ -187,7 +187,6 @@ pub fn run_setup() -> Result<Config> {
     if !cfg.context_window_explicit {
         cfg.context_window = known_context_window(&cfg.model);
     }
-    cfg.sync_prices();
     cfg.save()?;
     println!(
         "\n\x1b[32m✓ {} · {} · {}\x1b[0m  \x1b[2msaved {}\x1b[0m",
