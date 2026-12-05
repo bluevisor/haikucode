@@ -111,7 +111,7 @@ fn slash_commands_offer_their_options() {
     let (h, _cmd_rx) = test_handles();
     for (opt, _) in crate::ui::types::SLASH_OPTIONS {
         let cmd = opt.split(' ').next().unwrap();
-        assert!(crate::ui::types::SLASH_COMMANDS.iter().any(|(c, _)| *c == cmd), "{opt} names no command");
+        assert!(crate::ui::types::SLASH_COMMANDS.iter().any(|(c, _, _)| *c == cmd), "{opt} names no command");
     }
     app.input = "/permissions ".into();
     let opts: Vec<&str> = app.slash_suggestions().iter().map(|(c, _)| *c).collect();

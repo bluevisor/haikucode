@@ -315,10 +315,11 @@ impl App {
         if self.mode == Mode::Idle && self.input.starts_with('/') && !self.input.contains(char::is_whitespace) {
             let mut scored: Vec<_> = SLASH_COMMANDS
                 .iter()
-                .chain(self.custom_palette.iter())
-                .chain(self.mcp_palette.iter())
+                .map(|&(cmd, _, desc)| (cmd, desc))
+                .chain(self.custom_palette.iter().copied())
+                .chain(self.mcp_palette.iter().copied())
                 .filter(|(cmd, _)| cmd.starts_with(&self.input))
-                .map(|&(cmd, desc)| {
+                .map(|(cmd, desc)| {
                     let count = self.cmd_uses.get(cmd).copied().unwrap_or(0);
                     (cmd, desc, count)
                 })
