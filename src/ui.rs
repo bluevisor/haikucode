@@ -54,7 +54,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use std::collections::HashMap;
 use types::{
-    caps_char, ctrl_c_or_d, picker_step_for_key, BannerColor, CursorKind,
+    caps_char, picker_step_for_key, BannerColor, CursorKind,
     Glyphs, Kind, Mode, PickAction, Picker, ProviderDraft, ProviderStep, TLine, DOUBLE_PRESS_TIMEOUT, GLYPHS_A, GLYPHS_U,
     MAX_SUGGEST, MAX_TRANSCRIPT, PICKER_VISIBLE, SETTING_LABELS, SETTING_ROWS, SLASH_COMMANDS, SPIN_A, SPIN_U,
 };
