@@ -222,9 +222,6 @@ pub struct App {
     /// What the terminal can display, detected once (see `TermCaps`).
     term: TermCaps,
     glyphs: Glyphs,
-    /// `term.ascii`, fixed at construction: kept as a field only because
-    /// ui/provider.rs (owned elsewhere for now) reads it by that name.
-    ascii: bool,
     palette: Palette,
     /// Cached rendered lines for the static (non-`live`) transcript. Rebuilding
     /// this for every frame meant re-wrapping thousands of lines per streamed
@@ -439,7 +436,6 @@ impl App {
             force_clear: false,
             term: cfg.term,
             glyphs: if cfg.term.ascii { GLYPHS_A } else { GLYPHS_U },
-            ascii: cfg.term.ascii,
             palette: palette_for(&cfg.settings.theme, cfg.term.colors16),
             disp_cache: Vec::new(),
             disp_cache_width: usize::MAX,

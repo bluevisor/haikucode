@@ -10,7 +10,7 @@ impl App {
     /// sign-in", or "not set up".
     fn provider_status(&self, name: &str) -> String {
         let s = &self.settings;
-        let tick = if self.ascii { "*" } else { "✓" };
+        let tick = if self.term.ascii { "*" } else { "✓" };
         if s.has_credentials_for(name) {
             format!("{tick} {}", crate::config::method_short(name, s.auth_for(name)))
         } else {
@@ -573,7 +573,7 @@ impl App {
         self.mode = Mode::Idle;
         let s = &self.settings;
         let model = if d.model.is_empty() { s.model.clone() } else { d.model.clone() };
-        let tick = if self.ascii { "*" } else { "✓" };
+        let tick = if self.term.ascii { "*" } else { "✓" };
         self.push(
             Kind::Notice,
             format!("{tick} {} · {} · {model}", s.provider, crate::config::method_short(&s.provider, s.auth())),
