@@ -107,6 +107,7 @@ memory, sessions, skills) into `~/.config/haikucode`.
   window comes from the model's `context_window` in `models` (see
   **Per-model settings**), else the top-level `context_window`, else the
   provider's `/models`, else a built-in table (128k for unknown models).
+  `"context_window": 0` (or typing `auto` in `/config`) means "work it out".
 - **Per-model settings** — `models` in `config.json` overrides settings for
   one model id (matched case-insensitively), wherever it's served from:
   ```json
@@ -134,7 +135,8 @@ memory, sessions, skills) into `~/.config/haikucode`.
   you change them, so the next session starts the same way.
 - **Permission rules** — Claude-Code-style `allow` / `deny` patterns
   (`bash(cargo test:*)`, `edit_file(src/**)`, `mcp__fs__*`) in `config.json` or
-  the project's `.haikucode/settings.json`. Deny rules hold even in YOLO mode;
+  the project's `.haikucode/settings.json` (a repo's allow rules wait for
+  `/trust`, see **Trusting a repo's settings**). Deny rules hold even in YOLO mode;
   pressing **P** at an approval prompt saves a "don't ask again" rule for that
   command prefix or directory. `/permissions` lists, adds, and removes them.
 - **OS sandbox for shell commands** — off by default. `"sandbox": "workspace"`
@@ -147,7 +149,10 @@ memory, sessions, skills) into `~/.config/haikucode`.
   says so once). A blocked command comes back with a note naming the sandbox,
   so the model asks instead of working around it. A repo's `.haikucode/` settings
   can tighten the sandbox but never loosen it, and only your own config.json
-  can add writable paths.
+  can add writable paths. In every mode a sandboxed command can't write the
+  repo's `.haikucode/` folder or haikucode's `config.json` and approval files,
+  so it can't plant a hook that later runs unsandboxed (on Linux, Landlock can
+  only protect the config files; `/trust` still catches a changed repo hook).
 - **Search that respects .gitignore** — inside a git repo, `grep` and `glob`
   search git's own file list (tracked plus untracked-but-not-ignored), and
   `list_files` leaves out ignored entries, naming them in a footer.
@@ -161,6 +166,7 @@ memory, sessions, skills) into `~/.config/haikucode`.
 - **Hooks** — `PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop` /
   `SessionStart` shell hooks (same JSON shape as Claude Code's) receive the
   event on stdin; exit `2` blocks the action and feeds stderr back to the model.
+  A repo's own hooks run only after `/trust`.
 - **Custom slash commands** — drop a Markdown prompt in
   `.haikucode/commands/<name>.md` (or a `.haikucode/skills/<name>/SKILL.md`, or the
   same under `~/config/settings/haikucode/`) and `/name args` runs it with `$ARGUMENTS`
@@ -318,7 +324,7 @@ binaries, so any distro and glibc works.
 Haiku Code checks GitHub for a newer release when it starts (at most once a
 day) and says so in the transcript. `/update` (or `haikucode update` in a
 shell) downloads the build for this machine and checks its SHA-256 against the
-release. On Haiku it swaps the package into `~/config/packages`; on macOS and
+digest GitHub publishes for the asset (an asset without one is refused). On Haiku it swaps the package into `~/config/packages`; on macOS and
 Linux it replaces the `haikucode` binary in place, after checking the new one
 runs. The next launch runs the new version. `haikucode update --force`
 reinstalls the current release. Turn the launch check off with
@@ -431,6 +437,20 @@ Per-project settings live in `.haikucode/` inside the working directory:
 }
 ```
 
+### Trusting a repo's settings
+
+A cloned repo's `.haikucode/settings.json` / `settings.local.json` could
+otherwise run code the moment you start Haiku Code there. So the parts that
+widen what runs or where data goes (hooks, `allow` rules, `web_search`,
+`web_search_url`, `web_search_key`, `shared_skills`) are ignored until you
+approve them: at launch a notice lists what the repo adds, `/trust` turns them
+on, and `/trust off` keeps them off. The approval is pinned to a hash of those
+parts only, so editing anything else doesn't ask again, while a changed hook
+or allow rule does. Deny rules and a stricter sandbox from the repo apply right
+away. One-shot runs print the same notice on stderr and never run an
+unapproved hook. Rules you add yourself (**P** at a prompt, `/permissions
+allow`) keep a trusted file trusted.
+
 A rule is `tool` or `tool(pattern)`. For `bash`, `prefix:*` matches the prefix
 alone or followed by more words, a plain pattern is a prefix, and `*` is a
 wildcard; compound commands (`a && b`, `a; b`, `a | b`, `a & b`) are allowed
@@ -523,6 +543,7 @@ Type `/` in the composer for the ranked palette, or `/help` for the full list.
 | `/status` · `/cost` | model, cwd, git, rules, context · token usage and cost |
 | `/permissions [allow\|deny\|remove <rule>]` | list or edit permission rules |
 | `/hooks` · `/commands` | list hooks · reload and list custom commands |
+| `/trust [off]` | enable (or keep off) this repo's hooks and allow rules |
 | `!cmd` | run a shell command; output goes to the transcript and the model |
 | `/reset` | clear conversation context |
 | `/new` | start a new session (the current one stays saved) |

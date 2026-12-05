@@ -10,7 +10,7 @@ change it" part.
 ```sh
 cargo build                                   # debug build: target/debug/haikucode
 cargo run -- "say hi"                         # one-shot mode, no TUI
-cargo test --bins                             # unit tests (about 260, a few seconds)
+cargo test --bins                             # unit tests (about 430, a few seconds)
 cargo test --bins -- --ignored                # also the live MCP / web tests (network)
 cargo clippy --all-targets -- -D warnings     # must be clean: CI fails on any lint
 ```

@@ -120,6 +120,7 @@ in the TUI: @path attaches a file · !cmd runs a shell command · Tab autocomple
 config: ~/config/settings/haikucode/config.json  (key also via HAIKUCODE_API_KEY, or the
         configured provider's var, e.g. DEEPSEEK_API_KEY / OPENAI_API_KEY)
 project: .haikucode/settings.json {permissions: {allow, deny}, hooks, auto_bump_version}
+         (a repo's hooks and allow rules stay off until /trust)
          .haikucode/commands/*.md  custom slash commands ($ARGUMENTS)
 instructions: the first of HAIKUCODE.md / AGENTS.md / CLAUDE.md / GEMINI.md in ~/config/settings/haikucode
               and in each directory from the repo root down to the working directory
