@@ -946,7 +946,10 @@ pub(crate) mod tests {
         assert!(matches!(edit, EditPreview::Err(ref e) if e.contains("is a FIFO")));
         assert!(preview.unwrap_err().contains("is a FIFO"));
         let (dev, dir_err) = within(move || {
-            (open_regular(Path::new("/dev/zero"), "/dev/zero", true, "read").err(), read_file(&std::env::temp_dir().to_string_lossy(), None, None))
+            // The real temp dir: on Haiku /tmp is itself a symlink, which
+            // read_file refuses before it could say "directory".
+            let tmp = std::env::temp_dir().canonicalize().unwrap();
+            (open_regular(Path::new("/dev/zero"), "/dev/zero", true, "read").err(), read_file(&tmp.to_string_lossy(), None, None))
         });
         assert!(dev.unwrap().contains("is a device"));
         assert!(dir_err.contains("is a directory"), "{dir_err}");
@@ -1025,7 +1028,11 @@ pub(crate) mod tests {
         let a = dir.join("a.txt");
         let b = dir.join("b.txt");
         std::fs::write(&a, "old\n").unwrap();
-        std::fs::hard_link(&a, &b).unwrap();
+        if std::fs::hard_link(&a, &b).is_err() {
+            // BFS (Haiku) has no hard links: nothing to keep together.
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
         assert!(apply_write(&a.to_string_lossy(), "new\n").starts_with("OK"));
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "new\n", "the other link sees the edit");
         assert_eq!(std::fs::metadata(&a).unwrap().ino(), std::fs::metadata(&b).unwrap().ino());
