@@ -3,6 +3,44 @@
 
 use super::*;
 
+/// Every top-level config.json key `absorb_disk` reads into a typed field —
+/// including legacy keys it folds into newer ones and doesn't write back
+/// (`model_context_windows`, `thinking`, `api`, the old global `auth_mode`).
+/// Any other key is unknown here and carried through verbatim in `extra`.
+pub(super) const MODELED_KEYS: &[&str] = &[
+    "provider",
+    "base_url",
+    "model",
+    "api_keys",
+    "api_key",
+    "oauth",
+    "theme",
+    "context_window",
+    "models",
+    "model_context_windows",
+    "price_in",
+    "price_out",
+    "price_cached_in",
+    "price_currency",
+    "mcp_servers",
+    "update_check",
+    "show_thinking",
+    "auto_commit",
+    "statusline",
+    "thinking",
+    "permission",
+    "auth_mode",
+    "auth_modes",
+    "max_tool_calls",
+    "temperature",
+    "reasoning",
+    "apis",
+    "api",
+    "prices",
+    "presets",
+    "custom_providers",
+];
+
 impl Config {
     /// Read config.json leniently: each known field is merged independently,
     /// so one malformed field (a typo in mcp_servers, say) can't reset the
@@ -188,20 +226,15 @@ impl Config {
         // fields, and the fold above then stored them as if user-set, so a
         // later change to the built-in table never reached that provider.
         cfg.drop_built_in_price_copies();
-        for key in [
-            "permissions",
-            "hooks",
-            "auto_bump_version",
-            "shared_skills",
-            "sandbox",
-            "sandbox_network",
-            "sandbox_allow_write",
-            "web_search",
-            "web_search_url",
-            "web_search_key",
-        ] {
-            if let Some(x) = v.get(key) {
-                cfg.extra.insert(key.to_string(), x.clone());
+        // Everything else is carried through untouched: settings other parts
+        // read straight from the file (`permissions`, `hooks`, `sandbox`,
+        // `web_search`, …) and keys a newer version added. A rewrite must
+        // never drop a key just because this list wasn't updated.
+        if let Some(obj) = v.as_object() {
+            for (k, x) in obj {
+                if !MODELED_KEYS.contains(&k.as_str()) {
+                    cfg.extra.insert(k.clone(), x.clone());
+                }
             }
         }
     }
@@ -428,8 +461,12 @@ impl Config {
         if !on_disk.presets.is_empty() {
             json["presets"] = serde_json::to_value(&on_disk.presets).unwrap_or_default();
         }
+        // Unmodeled keys never collide with a typed one (see MODELED_KEYS),
+        // but a typed value must win if they ever did.
         for (k, v) in &on_disk.extra {
-            json[k.as_str()] = v.clone();
+            if json.get(k).is_none() {
+                json[k.as_str()] = v.clone();
+            }
         }
         json
     }

@@ -266,3 +266,38 @@ fn with_lock_excludes_a_second_holder_and_releases_on_return() {
     assert!(!dir.join("state.json.lock").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Unknown top-level keys (a newer version's, or a setting another module
+/// reads straight from the file) survive a rewrite without anyone listing
+/// them; the keys haikucode models are never duplicated into `extra`, and
+/// folded legacy keys are migrated rather than written back.
+#[test]
+fn unmodeled_keys_are_carried_through_and_modeled_ones_are_not() {
+    let v = serde_json::json!({
+        "provider": "deepseek",
+        "thinking": true,
+        "model_context_windows": {"m": 8192},
+        "sandbox": {"network": false},
+        "some_future_key": [1, 2, 3],
+        "web_search": "brave"
+    });
+    let mut c = Config::default();
+    c.absorb_disk(&v);
+    assert!(c.extra.keys().all(|k| !super::disk::MODELED_KEYS.contains(&k.as_str())));
+    let out = c.to_disk_json();
+    for k in ["sandbox", "some_future_key", "web_search"] {
+        assert_eq!(out[k], v[k], "{k}");
+    }
+    assert!(out.get("thinking").is_none() && out.get("model_context_windows").is_none(), "{out}");
+    // Every key the writer produces is one the reader models, so it can't
+    // also arrive through `extra`.
+    let mut full = Config::default();
+    full.prices.insert("deepseek".into(), PriceList { price_in: 1.0, ..Default::default() });
+    full.apply_patch(&ConfigPatch::ApiKey("k".into()));
+    full.apply_patch(&ConfigPatch::ContextWindow(1000));
+    full.statusline = vec!["git".into()];
+    let out = full.to_disk_json();
+    for k in out.as_object().unwrap().keys() {
+        assert!(super::disk::MODELED_KEYS.contains(&k.as_str()), "{k} is written but not in MODELED_KEYS");
+    }
+}
