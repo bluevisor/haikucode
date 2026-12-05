@@ -53,6 +53,9 @@ pub struct Hooks {
 }
 
 impl Hooks {
+    /// Every layer's hooks, as screened by `settings_layers`: a repo's hooks
+    /// only once the user has trusted them (`/trust`, see trust.rs), so a
+    /// cloned repo can't run a command at launch.
     pub fn load() -> Hooks {
         let mut h = Hooks::default();
         for (_, v) in crate::config::settings_layers() {

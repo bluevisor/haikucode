@@ -18,6 +18,8 @@
 //!
 //! Rules are merged from, lowest to highest priority: `config.json`
 //! (`permissions`), `.haikucode/settings.json`, `.haikucode/settings.local.json`.
+//! A repo file's `allow` rules count only once the user has trusted it
+//! (`/trust`, see trust.rs); its `deny` rules always do.
 //! `deny` always wins over `allow` and is enforced even in YOLO mode; a
 //! matching `allow` skips the approval prompt in ask mode. Compound bash
 //! commands (`a && b | c`) are allowed only when every segment is allowed and
@@ -306,7 +308,8 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// Merge rules from every settings layer (see module docs).
+    /// Merge rules from every settings layer (see module docs), as screened
+    /// by `settings_layers`: an untrusted repo's allow rules aren't there.
     pub fn load() -> Policy {
         let mut p = Policy::default();
         for (_, v) in crate::config::settings_layers() {
@@ -504,7 +507,8 @@ pub fn with_rule(mut doc: Value, kind: &str, rule: &str) -> Result<Value, String
 }
 
 /// Append `rule` to `permissions.<kind>` in the settings file at `path`,
-/// creating the file if needed and leaving every other key untouched.
+/// creating the file if needed and leaving every other key untouched. A repo
+/// file that was trusted stays trusted: the rule is the user's own.
 pub fn persist_rule(path: &Path, kind: &str, rule: &str) -> std::io::Result<()> {
     let bad = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} {why}", path.display()));
     // A file that exists but doesn't parse is the user's problem to fix — not
@@ -514,11 +518,15 @@ pub fn persist_rule(path: &Path, kind: &str, rule: &str) -> std::io::Result<()> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Default::default()),
         Err(e) => return Err(e),
     };
-    let doc = with_rule(doc, kind, rule).map_err(|e| bad(format!("is {e}")))?;
+    let after = with_rule(doc.clone(), kind, rule).map_err(|e| bad(format!("is {e}")))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    crate::config::atomic_write(path, serde_json::to_string_pretty(&doc)?.as_bytes())
+    crate::config::atomic_write(path, serde_json::to_string_pretty(&after)?.as_bytes())?;
+    // Pinned from the documents in hand, not a re-read: a change that slips
+    // in after this write must not be approved with it.
+    crate::trust::carry_approval(path, &doc, &after)
+        .map_err(|e| std::io::Error::other(format!("saved, but couldn't keep this repo trusted: {e}")))
 }
 
 impl Policy {
@@ -538,9 +546,12 @@ impl Policy {
 }
 
 /// Remove `rule` from every layer that has it. Returns how many files changed.
+/// Works on the files as they are on disk: rewriting the screened view would
+/// silently delete a repo's not-yet-trusted hooks.
 pub fn remove_rule(rule: &str) -> usize {
     let mut n = 0;
-    for (path, mut doc) in crate::config::settings_layers() {
+    for (path, mut doc) in crate::config::settings_files() {
+        let before = doc.clone();
         let mut changed = false;
         if let Some(perms) = doc.get_mut("permissions").and_then(|p| p.as_object_mut()) {
             for kind in ["allow", "deny"] {
@@ -555,6 +566,9 @@ pub fn remove_rule(rule: &str) -> usize {
             if let Ok(s) = serde_json::to_string_pretty(&doc) {
                 if crate::config::atomic_write(&path, s.as_bytes()).is_ok() {
                     n += 1;
+                    // Fewer rules in a trusted file: still trusted (if this
+                    // fails, the next launch just asks again).
+                    let _ = crate::trust::carry_approval(&path, &before, &doc);
                 }
             }
         }

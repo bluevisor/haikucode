@@ -2,7 +2,7 @@
 
 use super::APPROVALS_FILE;
 use crate::config::McpServerConfig;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,14 +46,10 @@ fn project_servers(cwd: &Path) -> Option<(PathBuf, Vec<ProjectServer>)> {
         .iter()
         .filter_map(|(name, raw)| {
             let cfg = McpServerConfig::parse(raw)?;
-            Some((name.clone(), cfg, hex(&crate::auth::sha256(raw.to_string().as_bytes()))))
+            Some((name.clone(), cfg, crate::trust::hex(&crate::auth::sha256(raw.to_string().as_bytes()))))
         })
         .collect();
     Some((dir, list))
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// Expand `${VAR}` and `${VAR:-default}` from the environment. A variable
@@ -122,35 +118,16 @@ pub(super) fn write_store<T: Serialize>(path: &Path, value: &T) -> Result<(), St
     Ok(())
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct Decision {
-    allow: bool,
-    #[serde(default)]
-    hash: String,
-}
-
-/// project dir → server name → decision
-type Approvals = BTreeMap<String, BTreeMap<String, Decision>>;
-
 /// Some(true): approved for exactly this entry; Some(false): denied (a denial
 /// sticks even if the entry changes); None: never decided, or the approved
-/// entry has changed since.
+/// entry has changed since. The store is the one repo settings use too
+/// (`trust::approval`), in its own file.
 pub(super) fn approval(store: &Path, dir: &Path, name: &str, hash: &str) -> Option<bool> {
-    let all: Approvals = read_store(&store.join(APPROVALS_FILE));
-    let d = all.get(&dir.display().to_string())?.get(name)?;
-    if !d.allow {
-        return Some(false);
-    }
-    (d.hash == hash).then_some(true)
+    crate::trust::approval(&store.join(APPROVALS_FILE), dir, name, hash)
 }
 
 pub(super) fn record_approval(store: &Path, dir: &Path, name: &str, hash: &str, allow: bool) -> Result<(), String> {
-    let path = store.join(APPROVALS_FILE);
-    let mut all: Approvals = read_store(&path);
-    all.entry(dir.display().to_string())
-        .or_default()
-        .insert(name.to_string(), Decision { allow, hash: hash.to_string() });
-    write_store(&path, &all)
+    crate::trust::record(&store.join(APPROVALS_FILE), dir, name, hash, allow)
 }
 
 #[cfg(test)]

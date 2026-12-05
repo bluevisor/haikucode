@@ -47,8 +47,8 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Upper bound on list pages, against a server whose cursor never runs out.
 const MAX_PAGES: usize = 50;
 /// Files in haikucode's config dir: project-server decisions and OAuth tokens.
-const APPROVALS_FILE: &str = "mcp-approvals.json";
-const TOKENS_FILE: &str = "mcp-oauth.json";
+pub(crate) const APPROVALS_FILE: &str = "mcp-approvals.json";
+pub(crate) const TOKENS_FILE: &str = "mcp-oauth.json";
 
 /// Built-in tools for MCP resources, advertised while any server has some.
 pub const LIST_RESOURCES: &str = "list_mcp_resources";

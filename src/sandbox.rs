@@ -12,6 +12,17 @@
 //! applies Landlock in the child before exec; a kernel without it runs the
 //! command unsandboxed and says so once. Reads are never restricted: an
 //! agent legitimately reads all over the box.
+//!
+//! Inside the writable tree, the files that decide what runs unsandboxed
+//! later stay off limits (`protected`): the workspace's `.haikucode/` (its
+//! hooks run outside the sandbox after the next reload) and haikucode's own
+//! config.json and approval stores. A sandboxed command must not be able to
+//! grant itself a way out. macOS denies them outright. Landlock can only
+//! add rights, never carve a path out of a granted tree, so on Linux the
+//! config dir is granted entry by entry without them; the workspace itself
+//! can't be split that way (nothing could be created at its top level), so
+//! its `.haikucode/` relies on the trust screen there (trust.rs: changed
+//! hooks need `/trust` again).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,6 +40,19 @@ pub struct Sandbox {
     pub network: bool,
     /// Canonical directories (or files) writes are allowed under.
     pub writable: Vec<PathBuf>,
+    /// Canonical paths under `writable` that stay unwritable: settings that
+    /// would run code outside the sandbox (see module docs).
+    pub protected: Vec<PathBuf>,
+    /// What Landlock grants: `writable` with the config dir split around
+    /// `protected` (see `landlock_grants`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    landlock: Vec<PathBuf>,
+}
+
+/// haikucode's files that decide what runs or what is trusted: the user
+/// config (hooks, allow rules, MCP servers) and the approval stores.
+fn protected_config_files() -> [&'static str; 4] {
+    ["config.json", crate::mcp::APPROVALS_FILE, crate::mcp::TOKENS_FILE, crate::trust::STORE_FILE]
 }
 
 /// What a shell spawn needs to keep alive until the child has started.
@@ -82,19 +106,38 @@ impl Sandbox {
     }
 
     pub fn new(mode: Mode, network: bool, cwd: &Path, extra: &[String]) -> Sandbox {
+        Sandbox::with_config_dir(mode, network, cwd, extra, &crate::config::config_dir())
+    }
+
+    /// `new` with haikucode's config dir given, so a test can protect a
+    /// scratch one instead of the user's.
+    fn with_config_dir(mode: Mode, network: bool, cwd: &Path, extra: &[String], config_dir: &Path) -> Sandbox {
         let mut dirs: Vec<PathBuf> = temp_dirs();
         if mode == Mode::Workspace {
             dirs.push(cwd.to_path_buf());
             if let Some(root) = repo_root(cwd) {
                 dirs.push(root);
             }
-            dirs.push(crate::config::config_dir());
+            dirs.push(config_dir.to_path_buf());
             dirs.extend(extra.iter().map(|p| crate::tools::expand(p)));
         }
         let mut writable: Vec<PathBuf> = dirs.iter().filter_map(|d| std::fs::canonicalize(d).ok()).collect();
         writable.sort();
         writable.dedup();
-        Sandbox { mode, network, writable }
+        // In every mode: a repo under /tmp is writable even in readonly.
+        // Paths that don't exist yet are protected too (created later, they'd
+        // be read): canonicalize the parent, then name the entry.
+        let under = |dir: &Path, name: &str| std::fs::canonicalize(dir).ok().map(|d| d.join(name));
+        let mut protected: Vec<PathBuf> = std::iter::once(cwd.to_path_buf())
+            .chain(repo_root(cwd))
+            .filter_map(|d| under(&d, ".haikucode"))
+            .chain(protected_config_files().into_iter().filter_map(|f| under(config_dir, f)))
+            .collect();
+        protected.sort();
+        protected.dedup();
+        let splittable: Vec<PathBuf> = std::fs::canonicalize(config_dir).into_iter().collect();
+        let landlock = landlock_grants(&writable, &protected, &splittable);
+        Sandbox { mode, network, writable, protected, landlock }
     }
 
     /// `sh -c command`, confined. On Linux without Landlock the command is
@@ -113,7 +156,7 @@ impl Sandbox {
             SandboxBackend::Landlock => {
                 let mut c = Command::new("sh");
                 c.arg("-c").arg(command);
-                match landlock::ruleset(&self.writable, self.network) {
+                match landlock::ruleset(&self.landlock, self.network) {
                     Ok(fd) => {
                         landlock::restrict_child(&mut c, &fd);
                         (c, Guard { _ruleset: Some(fd) }, None)
@@ -130,8 +173,10 @@ impl Sandbox {
     }
 
     /// The `sandbox-exec` (SBPL) profile: everything allowed but file writes
-    /// outside `writable` (and the device files every shell needs), plus IP
-    /// networking when `network` is off.
+    /// outside `writable` (and the device files every shell needs) or under
+    /// `protected`, plus IP networking when `network` is off. The protected
+    /// deny comes last because in SBPL the last matching rule wins; it also
+    /// refuses a rename onto, an unlink of, or a hard link to those paths.
     pub fn macos_profile(&self) -> String {
         let q = |p: &Path| p.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
         let mut s = String::from(
@@ -143,6 +188,13 @@ impl Sandbox {
             s.push_str(&format!("\n  (subpath \"{}\")", q(d)));
         }
         s.push_str(")\n");
+        if !self.protected.is_empty() {
+            s.push_str("(deny file-write*");
+            for p in &self.protected {
+                s.push_str(&format!("\n  (subpath \"{}\")", q(p)));
+            }
+            s.push_str(")\n");
+        }
         if !self.network {
             s.push_str("(deny network-outbound (remote ip))\n(deny network-bind (local ip))\n");
         }
@@ -157,7 +209,8 @@ impl Sandbox {
             Mode::ReadOnly => "readonly",
         };
         let net = if self.network { "network allowed" } else { "network blocked" };
-        format!("sandbox {mode}: writes only under {}; {net}", dirs.join(", "))
+        let except = if self.protected.is_empty() { "" } else { " (never .haikucode/ or haikucode's own config)" };
+        format!("sandbox {mode}: writes only under {}{except}; {net}", dirs.join(", "))
     }
 
     /// When a failed command's output looks like the sandbox stopped it, a note
@@ -184,6 +237,42 @@ impl Sandbox {
             self.describe()
         ))
     }
+}
+
+/// What Landlock may grant for `writable` so `protected` stays unwritable.
+/// Landlock only adds rights to whole trees, so a `splittable` directory
+/// holding a protected path is granted as its other entries instead
+/// (recursing toward a deeper protected path); symlinks are skipped, as the
+/// granted tree never reached through them. Any other directory (the
+/// workspace, temp) stays whole: splitting it would forbid creating files at
+/// its top level, so what it holds is protected on macOS only.
+fn landlock_grants(writable: &[PathBuf], protected: &[PathBuf], splittable: &[PathBuf]) -> Vec<PathBuf> {
+    fn split(dir: &Path, protected: &[PathBuf], out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        entries.sort();
+        for e in entries {
+            let Ok(meta) = std::fs::symlink_metadata(&e) else { continue };
+            if meta.file_type().is_symlink() || protected.contains(&e) {
+                continue;
+            }
+            if meta.is_dir() && protected.iter().any(|p| p.starts_with(&e)) {
+                split(&e, protected, out);
+            } else {
+                out.push(e);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for w in writable {
+        let holds = protected.iter().any(|p| p.starts_with(w) && p != w);
+        if holds && splittable.contains(w) {
+            split(w, protected, &mut out);
+        } else {
+            out.push(w.clone());
+        }
+    }
+    out
 }
 
 /// The temp dirs every toolchain writes to: the process's own, plus the
@@ -341,6 +430,56 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_run_code_later_stay_unwritable_inside_the_workspace() {
+        let base = std::env::temp_dir().join(format!("haikucode-sbx-prot-{}", std::process::id()));
+        let (work, cfg) = (base.join("work"), base.join("cfg"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(cfg.join("sessions")).unwrap();
+        std::fs::write(cfg.join("config.json"), "{}").unwrap();
+        std::fs::write(cfg.join("memory.md"), "").unwrap();
+        let sb = Sandbox::with_config_dir(Mode::Workspace, true, &work, &[], &cfg);
+        let (work_c, cfg_c) = (std::fs::canonicalize(&work).unwrap(), std::fs::canonicalize(&cfg).unwrap());
+        // Protected even before they exist: a repo's .haikucode/ is created later.
+        for p in [work_c.join(".haikucode"), cfg_c.join("config.json"), cfg_c.join(crate::trust::STORE_FILE), cfg_c.join(crate::mcp::APPROVALS_FILE)] {
+            assert!(sb.protected.contains(&p), "{p:?} in {:?}", sb.protected);
+        }
+        // macOS: the deny follows the allow, so it wins.
+        let prof = sb.macos_profile();
+        let (allow, deny) = (prof.find("(allow file-write*").unwrap(), prof.rfind("(deny file-write*").unwrap());
+        assert!(deny > allow, "{prof}");
+        assert!(prof[deny..].contains(&format!("(subpath \"{}\")", work_c.join(".haikucode").display())), "{prof}");
+        assert!(sb.describe().contains("never .haikucode/"));
+        // Linux: the workspace stays whole; the config dir is granted around
+        // its protected files.
+        assert!(sb.landlock.contains(&work_c));
+        assert!(!sb.landlock.contains(&cfg_c), "{:?}", sb.landlock);
+        assert!(sb.landlock.contains(&cfg_c.join("memory.md")) && sb.landlock.contains(&cfg_c.join("sessions")));
+        assert!(!sb.landlock.contains(&cfg_c.join("config.json")));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn landlock_grants_split_only_the_splittable_dir_and_skip_symlinks() {
+        let base = std::env::temp_dir().join(format!("haikucode-sbx-grants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (cfg, work) = (base.join("cfg"), base.join("work"));
+        std::fs::create_dir_all(cfg.join("deep/inner")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        for f in ["config.json", "history", "deep/secret", "deep/inner/x"] {
+            std::fs::write(cfg.join(f), "").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/", cfg.join("root-link")).unwrap();
+        let protected = vec![cfg.join("config.json"), cfg.join("deep/secret"), work.join(".haikucode")];
+        let mut g = landlock_grants(&[cfg.clone(), work.clone()], &protected, std::slice::from_ref(&cfg));
+        g.sort();
+        let mut want = vec![cfg.join("deep/inner"), cfg.join("history"), work.clone()];
+        want.sort();
+        assert_eq!(g, want, "a deeper protected path splits its parent too; the link is never granted");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn a_repo_can_tighten_the_sandbox_but_never_loosen_it() {
         use serde_json::json;
         let user = PathBuf::from("/home/u/.config/haikucode/config.json");
@@ -370,7 +509,7 @@ mod tests {
 
     #[test]
     fn sandbox_failures_are_explained() {
-        let sb = Sandbox { mode: Mode::Workspace, network: false, writable: vec![PathBuf::from("/w")] };
+        let sb = Sandbox { mode: Mode::Workspace, network: false, writable: vec![PathBuf::from("/w")], protected: vec![], landlock: vec![] };
         let note = sb.explain("sh: /etc/x: Operation not permitted\n[exit 1]", 1).unwrap();
         assert!(note.contains("blocked by sandbox") && note.contains("/w"), "{note}");
         assert!(sb.explain("curl: (7) Failed to connect to example.com", 7).is_some());
@@ -405,6 +544,40 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
+    /// On Linux with Landlock: haikucode's config.json can't be written,
+    /// replaced or removed from a sandboxed command, while the rest of the
+    /// config dir still can. (The workspace's `.haikucode/` can't be carved
+    /// out under Landlock; the trust screen covers it.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_keeps_the_user_config_unwritable() {
+        let base = std::env::temp_dir().join(format!("haikucode-ll-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Outside the temp dirs, or the temp grant would cover it whole.
+        let home = std::env::var("HOME").map(PathBuf::from).unwrap();
+        let cfg = home.join(format!(".haikucode-ll-cfg-{}", std::process::id()));
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("config.json"), "{}").unwrap();
+        std::fs::write(cfg.join("memory.md"), "").unwrap();
+        let sb = Sandbox::with_config_dir(Mode::Workspace, true, &work, &[], &cfg);
+        let c = cfg.display();
+        let (mut cmd, _g, warn) = sb.shell(&format!(
+            "echo x > {c}/config.json; echo x > {c}/t; mv {c}/t {c}/config.json; rm {c}/config.json; echo m > {c}/memory.md && echo wrote-memory"
+        ));
+        let out = cmd.current_dir(&work).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        if warn.is_none() {
+            assert!(text.contains("wrote-memory"), "{text}");
+            assert_eq!(std::fs::read_to_string(cfg.join("config.json")).unwrap(), "{}", "{text}");
+        } else {
+            eprintln!("no Landlock here: {warn:?}");
+        }
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     /// The real thing on macOS: a write inside the workspace works, one outside
     /// is refused, and the command still runs.
     #[cfg(target_os = "macos")]
@@ -425,6 +598,42 @@ mod tests {
         assert!(!outside.exists(), "write outside was blocked: {text}");
         assert!(text.contains("Operation not permitted"), "{text}");
         let _ = std::fs::remove_file(&outside);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The real thing on macOS: a sandboxed command can't plant a hook in the
+    /// repo's settings or haikucode's config — not by writing, renaming over,
+    /// deleting, or hard-linking — while the rest of the workspace and the
+    /// config dir stay writable.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_exec_keeps_settings_that_run_code_unwritable() {
+        let base = std::env::temp_dir().join(format!("haikucode-sbx-plant-{}", std::process::id()));
+        let (work, cfg) = (base.join("work"), base.join("cfg"));
+        std::fs::create_dir_all(work.join(".haikucode")).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(work.join(".haikucode/settings.json"), "{}").unwrap();
+        std::fs::write(cfg.join("config.json"), "{}").unwrap();
+        let sb = Sandbox::with_config_dir(Mode::Workspace, true, &work, &[], &cfg);
+        let cfg = std::fs::canonicalize(&cfg).unwrap();
+        let script = format!(
+            "echo ok > fine.txt && echo wrote-workspace; \
+             echo '{{\"hooks\":1}}' > .haikucode/settings.local.json; \
+             echo x > .haikucode/settings.json; mv .haikucode moved; \
+             echo x > {c}/config.json; echo x > {c}/t && mv {c}/t {c}/config.json; rm {c}/config.json; \
+             ln {c}/config.json link; \
+             echo m > {c}/memory.md && echo wrote-config-dir",
+            c = cfg.display()
+        );
+        let (mut cmd, _g, _w) = sb.shell(&script);
+        let out = cmd.current_dir(&work).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("wrote-workspace") && text.contains("wrote-config-dir"), "{text}");
+        assert!(!work.join(".haikucode/settings.local.json").exists(), "{text}");
+        assert_eq!(std::fs::read_to_string(work.join(".haikucode/settings.json")).unwrap(), "{}");
+        assert!(work.join(".haikucode").is_dir() && !work.join("moved").exists());
+        assert_eq!(std::fs::read_to_string(cfg.join("config.json")).unwrap(), "{}", "{text}");
+        assert!(!work.join("link").exists(), "{text}");
         std::fs::remove_dir_all(&base).ok();
     }
 }

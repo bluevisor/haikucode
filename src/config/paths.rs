@@ -178,9 +178,11 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 /// Every settings document that can carry `permissions` / `hooks`, lowest
 /// priority first: the user's config.json, then the project's
 /// `.haikucode/settings.json` and `.haikucode/settings.local.json` (the latter is
-/// where "don't ask again" rules land, and belongs in .gitignore). Missing or
-/// malformed files are skipped. Each entry is (path, parsed JSON object).
-pub fn settings_layers() -> Vec<(PathBuf, serde_json::Value)> {
+/// where "don't ask again" rules land, and belongs in .gitignore), as they
+/// are on disk. Missing or malformed files are skipped. Each entry is (path,
+/// parsed JSON object). Only for rewriting those files and deciding trust:
+/// anything that *acts* on settings reads `settings_layers`.
+pub fn settings_files() -> Vec<(PathBuf, serde_json::Value)> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let paths = [
         config_path(),
@@ -197,8 +199,16 @@ pub fn settings_layers() -> Vec<(PathBuf, serde_json::Value)> {
         .collect()
 }
 
+/// `settings_files` as they may act: a repo file's hooks, allow rules and web
+/// search settings are dropped until the user has approved them with `/trust`
+/// (see trust.rs). Screened here, where settings enter, so no reader can
+/// forget to.
+pub fn settings_layers() -> Vec<(PathBuf, serde_json::Value)> {
+    crate::trust::screen_current(settings_files()).0
+}
+
 /// The value of `key` in the most specific settings layer that sets it
-/// (project local > project > config.json).
+/// (project local > project > config.json), after the trust screen.
 pub fn setting(key: &str) -> Option<serde_json::Value> {
     settings_layers().into_iter().rev().find_map(|(_, v)| v.get(key).cloned())
 }

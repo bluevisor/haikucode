@@ -26,6 +26,7 @@ mod startup;
 mod subcommands;
 mod sysinfo;
 mod tools;
+mod trust;
 mod ui;
 mod update;
 

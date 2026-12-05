@@ -213,6 +213,13 @@ impl App {
                 self.send_prompt_as(shown, task, h);
             }
             Cmd::Permissions(p) => self.permissions_command(p, h),
+            Cmd::Trust(arg) => match crate::trust::command(arg.as_deref()) {
+                Ok(m) => {
+                    self.push(Kind::Notice, m);
+                    let _ = h.cmd_tx.send(WorkerCmd::ReloadSettings);
+                }
+                Err(e) => self.push(Kind::ErrorK, e),
+            },
             Cmd::Hooks => {
                 for line in crate::hooks::Hooks::load().describe() {
                     self.push(Kind::Notice, line);
@@ -670,6 +677,8 @@ pub(super) enum Cmd {
     /// The base branch to review against.
     Review(Option<String>),
     Permissions(PermCmd),
+    /// `/trust` (approve this repo's widening settings), `/trust off`.
+    Trust(Option<String>),
     Hooks,
     Commands,
     Reset,
@@ -751,6 +760,7 @@ pub(super) fn parse_command(line: &str, ctx: &CmdCtx) -> Cmd {
         "status" => Cmd::Status,
         "review" => Cmd::Review(owned()),
         "permissions" => parse_permissions(arg.unwrap_or("")),
+        "trust" => Cmd::Trust(owned()),
         "hooks" => Cmd::Hooks,
         "commands" => Cmd::Commands,
         "reset" => Cmd::Reset,

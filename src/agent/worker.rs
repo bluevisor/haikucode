@@ -50,6 +50,11 @@ pub fn spawn(
         if !hooks.is_empty() {
             let _ = ui.send(UiEvent::Notice(format!("hooks: {} configured (/hooks)", hooks.hooks.len())));
         }
+        // The repo's hooks and allow rules that the loads above left out,
+        // before the SessionStart hooks below run without them.
+        if let Some(n) = crate::trust::notice() {
+            let _ = ui.send(UiEvent::Notice(n));
+        }
         if cfg.update_check {
             let ui = ui.clone();
             std::thread::spawn(move || {
@@ -209,6 +214,9 @@ pub fn spawn(
                         w.policy.deny.len(),
                         w.hooks.hooks.len()
                     )));
+                    if let Some(n) = crate::trust::notice() {
+                        let _ = w.ui.send(UiEvent::Notice(n));
+                    }
                 }
                 WorkerCmd::Login(name) => {
                     w.cancel.store(false, Ordering::Relaxed);

@@ -183,6 +183,7 @@ pub const SLASH_COMMANDS: &[(&str, &[&str], &str)] = &[
     ("/cost", &[], "session token usage and cost"),
     ("/permissions", &["/perms"], "list / allow / deny permission rules"),
     ("/hooks", &[], "list configured lifecycle hooks"),
+    ("/trust", &[], "enable this repo's hooks and allow rules (/trust off turns them off)"),
     ("/commands", &["/skills"], "reload and list custom slash commands"),
     ("/thinking", &[], "toggle full thinking + tool output vs thoughts and live status (Ctrl+T)"),
     ("/clear", &[], "clear the screen transcript"),
