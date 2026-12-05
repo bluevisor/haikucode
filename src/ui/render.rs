@@ -113,7 +113,7 @@ impl App {
     }
 
     pub(super) fn spin_frame(&self) -> &'static str {
-        if self.ascii {
+        if self.term.ascii {
             SPIN_A[self.spinner % SPIN_A.len()]
         } else {
             SPIN_U[self.spinner]
@@ -254,7 +254,7 @@ impl App {
     /// The theme's prompt with its marker showing the agent's activity.
     pub(super) fn prompt_str(&self) -> String {
         let base = self.palette.prompt.unwrap_or(self.glyphs.prompt);
-        activity::prompt_for(base, self.activity(), !self.ascii && !self.term.single_width)
+        activity::prompt_for(base, self.activity(), !self.term.ascii && !self.term.single_width)
     }
 
     /// Width of the prompt. Taken from the theme's own prompt: the activity
@@ -317,7 +317,7 @@ impl App {
     }
 
     fn render_rule(&self, f: &mut Frame, area: Rect) {
-        let ch = if self.ascii { "-" } else { "─" };
+        let ch = if self.term.ascii { "-" } else { "─" };
         let line = ch.repeat(area.width as usize);
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(line, Style::default().fg(self.palette.chrome)))),
@@ -331,7 +331,7 @@ impl App {
             Span::styled(format!(" {} ", self.cwd_label), Style::default().fg(self.palette.accent).add_modifier(Modifier::BOLD)),
         ];
         if let Some((branch, dirty)) = self.git_head.clone() {
-            let dot = if self.ascii || self.term.single_width { "*" } else { "●" };
+            let dot = if self.term.ascii || self.term.single_width { "*" } else { "●" };
             let dot_color = if dirty { self.palette.code } else { self.palette.diff_add };
             title_spans.push(Span::styled(
                 format!("{branch} "),

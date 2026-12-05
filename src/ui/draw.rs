@@ -14,7 +14,7 @@ impl App {
                     Span::styled(format!("{} ", self.spin_frame()), Style::default().fg(self.palette.accent)),
                     Span::styled(self.working_status(area.width.saturating_sub(2) as usize), Style::default().fg(self.dim_text())),
                 ])];
-                let mark = if self.ascii { "->" } else { "↳" };
+                let mark = if self.term.ascii { "->" } else { "↳" };
                 for q in &self.queued {
                     // One row per message: a multi-line one shows its first line.
                     let mut ql = q.lines();
@@ -66,7 +66,7 @@ impl App {
                         Style::default().fg(self.dim_text()),
                     ),
                 ]));
-                let marker = if self.ascii { ">" } else { "▸" };
+                let marker = if self.term.ascii { ">" } else { "▸" };
                 for (i, t) in THEMES.iter().enumerate() {
                     let sel = i == *cursor;
                     let lead = if sel { marker } else { " " };
@@ -91,8 +91,8 @@ impl App {
                         Style::default().fg(self.dim_text()),
                     ),
                 ])];
-                let marker = if self.ascii { ">" } else { "▸" };
-                let (on_box, off_box) = if self.ascii { ("[x]", "[ ]") } else { ("[✓]", "[ ]") };
+                let marker = if self.term.ascii { ">" } else { "▸" };
+                let (on_box, off_box) = if self.term.ascii { ("[x]", "[ ]") } else { ("[✓]", "[ ]") };
                 for (i, (id, on)) in items.iter().enumerate() {
                     let sel = i == *cursor;
                     let style = if sel {
@@ -123,7 +123,7 @@ impl App {
                     Span::styled("settings ", Style::default().fg(Color::Yellow)),
                     Span::styled(hint, Style::default().fg(self.dim_text())),
                 ]));
-                let marker = if self.ascii { ">" } else { "▸" };
+                let marker = if self.term.ascii { ">" } else { "▸" };
                 for (i, &row) in SETTING_ROWS.iter().enumerate() {
                     let label = SETTING_LABELS[row];
                     let sel = i == *cursor;
@@ -139,7 +139,7 @@ impl App {
                     let val = match edit {
                         Some(buf) if sel => {
                             let shown = if row == 3 { "•".repeat(buf.chars().count()) } else { buf.clone() };
-                            format!("{shown}{}", if self.ascii { "_" } else { "▏" })
+                            format!("{shown}{}", if self.term.ascii { "_" } else { "▏" })
                         }
                         _ => self.setting_value(row),
                     };
@@ -162,7 +162,7 @@ impl App {
                         ));
                     } else {
                         // What's been typed, so the filter isn't invisible.
-                        let caret = if self.ascii { "_" } else { "▏" };
+                        let caret = if self.term.ascii { "_" } else { "▏" };
                         header.push(Span::styled("  filter: ", Style::default().fg(self.dim_text())));
                         header.push(Span::styled(
                             format!("{}{caret}", picker.filter),
@@ -184,7 +184,7 @@ impl App {
                             Style::default().fg(self.dim_text()),
                         )));
                     } else {
-                        let marker = if self.ascii { ">" } else { "▸" };
+                        let marker = if self.term.ascii { ">" } else { "▸" };
                         let end = (picker.scroll + PICKER_VISIBLE).min(filtered.len());
                         for (fi, &idx) in filtered.iter().enumerate().take(end).skip(picker.scroll) {
                             let sel = fi == picker.cursor;
@@ -304,7 +304,7 @@ impl App {
 
         let prompt = self.prompt_str();
         let cursor = self.palette.cursor;
-        let block = if self.ascii { "#" } else { "▒" };
+        let block = if self.term.ascii { "#" } else { "▒" };
         let accent = Style::default().fg(self.palette.accent).add_modifier(Modifier::BOLD);
         let cont = " ".repeat(pw);
 
@@ -343,7 +343,7 @@ impl App {
                 let hint = if matches!(self.mode, Mode::Busy) {
                     "  type to queue the next message".to_string()
                 } else if let Some(ref s) = self.suggestion {
-                    if self.ascii {
+                    if self.term.ascii {
                         format!("  [{}] (Tab)", s)
                     } else {
                         format!("  {}  (Tab to accept)", s)
@@ -359,7 +359,7 @@ impl App {
         let sugg = self.slash_suggestions();
         if !sugg.is_empty() {
             let idx = self.suggest_idx.min(sugg.len() - 1);
-            let marker = if self.ascii { ">" } else { "▸" };
+            let marker = if self.term.ascii { ">" } else { "▸" };
             // Line the descriptions up past the longest entry (options run longer
             // than bare commands).
             let col = sugg.iter().map(|(n, _)| n.trim_end().chars().count()).max().unwrap_or(0).max(9);
@@ -393,7 +393,7 @@ impl App {
     /// is left out along with its separator.
     pub(super) fn render_status1(&self, f: &mut Frame, area: Rect) {
         let gray = Style::default().fg(self.dim_text());
-        let sep = Span::styled(if self.ascii { "  |  " } else { "  │  " }, Style::default().fg(self.palette.chrome));
+        let sep = Span::styled(if self.term.ascii { "  |  " } else { "  │  " }, Style::default().fg(self.palette.chrome));
         let mut spans: Vec<Span> = Vec::new();
         let mut prev: Option<&str> = None;
         let segments = self.statusline();
@@ -496,18 +496,18 @@ impl App {
     pub(super) fn render_status2(&self, f: &mut Frame, area: Rect) {
         let (glyph, text, color) = match self.perm() {
             crate::agent::PERM_AUTO => (
-                if self.ascii { ">>" } else { "▶▶" },
+                if self.term.ascii { ">>" } else { "▶▶" },
                 "YOLO mode · no approvals",
                 Color::Red,
             ),
             crate::agent::PERM_PLAN => (
-                if self.ascii { "#" } else { "◆" },
+                if self.term.ascii { "#" } else { "◆" },
                 "plan mode · read-only",
                 Color::Cyan,
             ),
-            _ => (if self.ascii { "*" } else { "●" }, "ask before edits", Color::Green),
+            _ => (if self.term.ascii { "*" } else { "●" }, "ask before edits", Color::Green),
         };
-        let down = if self.ascii { "| v" } else { "↓" };
+        let down = if self.term.ascii { "| v" } else { "↓" };
         // "new" only when something actually arrived; a manual scroll-up just
         // hints that the live end is below. Kept near the front of the line
         // (before the shift+tab hint and version) so a narrow terminal can't
