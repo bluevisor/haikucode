@@ -545,6 +545,34 @@ impl App {
         i
     }
 
+    /// Accept the suggestion on screen, the way Tab does: the ghost completion
+    /// fills the composer while the line is still empty (with text typed, Tab
+    /// means `@`-path completion instead), and the highlighted `/` palette
+    /// entry fills a partial command. `false` when nothing was on offer.
+    pub(super) fn accept_suggestion(&mut self) -> bool {
+        if let Some(s) = self.suggestion.clone() {
+            if self.input.is_empty() {
+                self.input = s;
+                self.cursor = self.char_len();
+                self.suggestion = None;
+                return true;
+            }
+            return false;
+        }
+        if self.input.starts_with('/') && !self.input.contains(char::is_whitespace) {
+            let sugg = self.slash_suggestions();
+            if sugg.is_empty() {
+                return false;
+            }
+            let idx = self.suggest_idx.min(sugg.len() - 1);
+            self.input = sugg[idx].0.to_string();
+            self.cursor = self.char_len();
+            self.suggest_idx = 0;
+            return true;
+        }
+        false
+    }
+
     /// Tab-complete the `@path` word ending at the cursor, wherever it sits in
     /// the line (`fix @src/ma` → `fix @src/main.rs`), not only a line that
     /// starts with `@`.
