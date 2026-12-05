@@ -659,3 +659,31 @@ fn a_long_question_is_wrapped_and_fully_visible() {
         "the panel is capped:\n{screen}"
     );
 }
+
+/// → accepts the visible suggestion exactly like Tab: the ghost completion
+/// fills the empty line, the highlighted `/` palette entry fills a partial
+/// command — and with nothing on offer it is plain cursor motion.
+#[test]
+fn right_arrow_accepts_suggestions_like_tab() {
+    let mut app = App::new(test_ui_config(), Vec::new());
+    let (h, _rx) = test_handles();
+    // The ghost completion fills the still-empty line.
+    app.suggestion = Some("look at the renderer".into());
+    app.on_key(key(KeyCode::Right), &h);
+    assert_eq!(app.input, "look at the renderer");
+    assert_eq!(app.cursor, app.input.chars().count());
+    // A partial `/` command: → fills the highlighted palette entry, the same
+    // one Tab would.
+    app.suggestion = None;
+    app.input = "/m".into();
+    app.cursor = app.input.chars().count();
+    let expected = app.slash_suggestions()[0].0.to_string();
+    app.on_key(key(KeyCode::Right), &h);
+    assert_eq!(app.input, expected);
+    assert!(app.input.starts_with("/m"));
+    // Nothing suggested: → moves the cursor one character.
+    app.input = "hello".into();
+    app.cursor = 0;
+    app.on_key(key(KeyCode::Right), &h);
+    assert_eq!(app.cursor, 1);
+}

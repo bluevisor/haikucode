@@ -336,27 +336,11 @@ impl App {
                 self.suggest_idx = 0;
             }
             KeyCode::Tab => {
-                if !self.input.starts_with('/') || self.input.contains(char::is_whitespace) {
-                    // Cycle suggestion
-                    if let Some(ref s) = self.suggestion {
-                        if !self.input.is_empty() {
-                            self.complete();
-                            return;
-                        }
-                        self.input = s.clone();
-                        self.cursor = self.char_len();
-                        self.suggestion = None;
-                        return;
-                    }
+                // Accept the suggestion on screen (ghost completion or the
+                // highlighted `/` palette entry); with nothing to accept, Tab
+                // falls back to `@`-path completion.
+                if !self.accept_suggestion() {
                     self.complete();
-                } else {
-                    let sugg = self.slash_suggestions();
-                    if !sugg.is_empty() {
-                        let idx = self.suggest_idx.min(sugg.len() - 1);
-                        self.input = sugg[idx].0.to_string();
-                        self.cursor = self.char_len();
-                        self.suggest_idx = 0;
-                    }
                 }
             }
             KeyCode::Backspace => self.on_key_edit(key),
@@ -384,7 +368,11 @@ impl App {
                 }
             }
             KeyCode::Right => {
-                if self.cursor < self.char_len() {
+                // Like Tab, the right key accepts the suggestion on screen: the
+                // ghost completion fills a still-empty line, and the highlighted
+                // `/` palette entry fills a partial command. With nothing on
+                // offer it is plain cursor motion.
+                if !self.accept_suggestion() && self.cursor < self.char_len() {
                     self.cursor += 1;
                 }
             }
