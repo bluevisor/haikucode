@@ -605,7 +605,6 @@ impl App {
 
     /// Make `provider` active with its address and model, and its saved key.
     pub(super) fn switch_provider(&mut self, provider: String, base_url: String, model: String, h: &Handles) {
-        self.bank_cost(); // spend so far keeps the old provider's price
         self.balance = None; // the old account's; the worker fetches the new one
         self.settings.sync_active_custom(); // remember what the old provider was on
         self.settings.provider = provider.clone();
@@ -618,9 +617,7 @@ impl App {
     }
 
     /// Apply a settings change here and in the worker (which saves it).
-    /// Spend so far is banked first: a patch can change the price list.
     pub(super) fn patch(&mut self, p: ConfigPatch, h: &Handles) {
-        self.bank_cost();
         self.settings.apply_patch(&p);
         let _ = h.cmd_tx.send(WorkerCmd::Patch(p));
     }

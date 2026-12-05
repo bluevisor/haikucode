@@ -202,3 +202,16 @@ fn picoder_settings_are_adopted_once() {
     assert!(adopt_picoder_from(&old, &new).is_none(), "second run copies nothing");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn with_lock_excludes_a_second_holder_and_releases_on_return() {
+    let dir = std::env::temp_dir().join(format!("hc-lock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("state.json");
+    let short = std::time::Duration::from_millis(50);
+    let inner = with_lock(&target, short, || with_lock(&target, short, || ()).is_err()).unwrap();
+    assert!(inner, "a second holder waits, then gives up");
+    assert!(with_lock(&target, short, || 7).unwrap() == 7, "released after the first returned");
+    assert!(!dir.join("state.json.lock").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

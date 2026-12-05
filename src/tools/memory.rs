@@ -75,59 +75,23 @@ pub fn remember(note: &str, global: bool) -> String {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     let line = memory_line(note, (!global).then_some(cwd.as_path()));
     let path = memory_path();
-    // Advisory lockfile to prevent concurrent instances from interleaving
-    // appends. create_new is atomic — only one process can own the lock at once.
-    let lock = path.with_extension("md.lock");
-    if let Err(e) = lock_acquire(&lock) {
-        return format!("ERROR: lock busy — another haikucode is writing memory: {e}");
-    }
-    let res = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut f| writeln!(f, "{line}"));
-    let _ = std::fs::remove_file(&lock);
+    // Another haikucode may be appending too: take the shared lock so
+    // the lines don't interleave.
+    let res = crate::config::with_lock(&path, std::time::Duration::from_millis(500), || {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| writeln!(f, "{line}"))
+    });
+    let res = match res {
+        Ok(r) => r,
+        Err(e) => return format!("ERROR: lock busy — another haikucode is writing memory: {e}"),
+    };
     match res {
         Ok(()) if global => format!("OK remembered (all projects): {note}"),
         Ok(()) => format!("OK remembered (for {}): {note}", cwd.display()),
         Err(e) => format!("ERROR: {e}"),
-    }
-}
-
-/// Acquire a lockfile with exponential backoff (up to ~500ms). Returns Ok(())
-/// or the last error from create_new.
-fn lock_acquire(lock_path: &std::path::Path) -> std::io::Result<()> {
-    let mut delay = std::time::Duration::from_millis(10);
-    loop {
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(lock_path)
-        {
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // A lock left behind by a killed process (or a power cut — the
-                // SD-card scenario this codebase designs for) would otherwise
-                // break `remember` forever; an append takes milliseconds, so a
-                // lock older than a few seconds is stale.
-                let stale = std::fs::metadata(lock_path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .map(|age| age > std::time::Duration::from_secs(10))
-                    .unwrap_or(false);
-                if stale {
-                    let _ = std::fs::remove_file(lock_path);
-                    continue;
-                }
-                if delay > std::time::Duration::from_millis(200) {
-                    return Err(e);
-                }
-                std::thread::sleep(delay);
-                delay *= 2;
-            }
-            Err(e) => return Err(e),
-        }
     }
 }
 

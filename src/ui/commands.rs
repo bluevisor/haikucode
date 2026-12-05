@@ -465,25 +465,28 @@ impl App {
         }
     }
 
+    /// Count a usage report, priced at the list in effect when it arrives:
+    /// a later provider, model or currency change never re-prices it, and
+    /// nothing has to remember to "bank" the old price first.
     pub(super) fn add_spent(&mut self, s: money::Spent) {
         self.sess_prompt += s.prompt;
         self.sess_completion += s.completion;
         self.sess_cached += s.cached;
         self.sess_written += s.written;
+        if let Some(p) = self.settings.effective_price_list() {
+            let c = s.cost(p.price_in, p.price_cached(), p.price_out);
+            self.priced_cost = Some(self.priced_cost.unwrap_or(0.0) + c);
+        }
     }
 
     /// Session cost so far, cache hits at the cached-input price; `None` when
     /// the active server's price is unknown (a custom provider without a
-    /// price list) — the cost readout is hidden.
+    /// price list) and nothing earlier was priced — the readout is hidden.
     pub(super) fn session_cost(&self) -> Option<f64> {
-        let live = self
-            .settings
-            .effective_price_list()
-            .map(|p| self.unbanked().cost(p.price_in, p.price_cached(), p.price_out));
-        match live {
-            Some(c) => Some(self.banked_cost + c),
+        match self.settings.effective_price_list() {
+            Some(_) => Some(self.priced_cost.unwrap_or(0.0)),
             // Priced spend from earlier stays visible on an unpriced server.
-            None => (self.banked_cost > 0.0).then_some(self.banked_cost),
+            None => self.priced_cost.filter(|c| *c > 0.0),
         }
     }
 
@@ -493,37 +496,13 @@ impl App {
         money::Currency::parse(&self.settings.price_currency())
     }
 
-    /// Tokens spent since the last bank (see `banked_cost`).
-    fn unbanked(&self) -> money::Spent {
-        money::Spent {
-            prompt: self.sess_prompt.saturating_sub(self.banked_at.prompt),
-            completion: self.sess_completion.saturating_sub(self.banked_at.completion),
-            cached: self.sess_cached.saturating_sub(self.banked_at.cached),
-            written: self.sess_written.saturating_sub(self.banked_at.written),
-        }
-    }
-
-    /// Price the spend so far at the current list before it changes.
-    pub(super) fn bank_cost(&mut self) {
-        if let Some(c) = self.session_cost() {
-            self.banked_cost = c;
-        }
-        self.banked_at = money::Spent {
-            prompt: self.sess_prompt,
-            completion: self.sess_completion,
-            cached: self.sess_cached,
-            written: self.sess_written,
-        };
-    }
-
     /// `/new` and `/resume` start a new session: its counters start at zero.
     pub(super) fn reset_session_counters(&mut self) {
         self.sess_prompt = 0;
         self.sess_completion = 0;
         self.sess_cached = 0;
         self.sess_written = 0;
-        self.banked_cost = 0.0;
-        self.banked_at = money::Spent::default();
+        self.priced_cost = None;
     }
 
     /// Change the reasoning setting: live in the worker, persisted, and shown.

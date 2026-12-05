@@ -255,12 +255,9 @@ pub struct App {
     /// Session input tokens served from / written to the provider's cache.
     sess_cached: u64,
     sess_written: u64,
-    /// Cost already priced: when the price list changes (a provider or model
-    /// switch), the tokens so far are priced at the old list and banked, so
-    /// the readout doesn't re-price past spend at the new one.
-    banked_cost: f64,
-    /// Token totals at the last bank, so only spend since then is priced live.
-    banked_at: money::Spent,
+    /// Session cost, each usage report priced at the list in effect when it
+    /// arrived (see `add_spent`); `None` until something was priced.
+    priced_cost: Option<f64>,
     balance: Option<money::Balance>,
     /// True once the "balance and prices are in different currencies" notice
     /// has been shown, so the per-turn balance refresh doesn't repeat it.
@@ -459,8 +456,7 @@ impl App {
             sess_completion: 0,
             sess_cached: 0,
             sess_written: 0,
-            banked_cost: 0.0,
-            banked_at: money::Spent::default(),
+            priced_cost: None,
             balance: None,
             settings: cfg.settings,
             cwd_label: cwd_label(),

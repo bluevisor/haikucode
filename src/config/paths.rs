@@ -72,6 +72,53 @@ pub fn memory_path() -> PathBuf {
     config_dir().join("memory.md")
 }
 
+/// Run `f` holding a cross-process lock on `target` (the lockfile is
+/// `<target>.lock`, taken with `create_new`, which only one process can win).
+/// Use it around every read-modify-write of a file more than one haikucode
+/// instance writes: memory.md, config.json, the OAuth token stores, sessions.
+/// Waits up to `max_wait` with exponential backoff, then returns the last
+/// error. A lock older than 30 s is stale (a killed process, a power cut) and
+/// is broken, so one crash can't wedge a file forever. The lock is released
+/// when `f` returns or panics.
+pub fn with_lock<T>(target: &Path, max_wait: std::time::Duration, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    struct Held(PathBuf);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let mut lock = target.as_os_str().to_owned();
+    lock.push(".lock");
+    let lock = PathBuf::from(lock);
+    let started = std::time::Instant::now();
+    let mut delay = std::time::Duration::from_millis(10);
+    let held = loop {
+        match std::fs::OpenOptions::new().create_new(true).write(true).open(&lock) {
+            Ok(_) => break Held(lock),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&lock)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(30));
+                if stale {
+                    let _ = std::fs::remove_file(&lock);
+                    continue;
+                }
+                if started.elapsed() + delay > max_wait {
+                    return Err(e);
+                }
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(500));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let out = f();
+    drop(held);
+    Ok(out)
+}
+
 /// Write `data` to `path` atomically: write a sibling temp file, fsync it, then
 /// rename over the target. A power loss mid-write (common on a Pi running off an
 /// SD card) then leaves either the intact old file or the complete new one —

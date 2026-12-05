@@ -400,6 +400,12 @@ fn set_prices(app: &mut App, currency: &str, price_in: f64, price_out: f64) {
     );
 }
 
+/// A fresh session that spent 100k in / 50k out at the current prices.
+fn respend(app: &mut App) {
+    app.reset_session_counters();
+    app.add_spent(crate::money::Spent { prompt: 100_000, completion: 50_000, ..Default::default() });
+}
+
 /// The status line's two money readouts, as drawn. This is the bug being
 /// guarded: a hardcoded `$` on the cost while the balance rendered as `¥`.
 #[test]
@@ -418,8 +424,7 @@ fn status_line_money_readouts_never_mix_currencies_silently() {
     // next to `¥135.70` looks comparable and isn't.
     let mut app = App::new(test_ui_config(), Vec::new());
     set_prices(&mut app, "USD", 0.14, 0.28);
-    app.sess_prompt = 100_000;
-    app.sess_completion = 50_000;
+    respend(&mut app);
     app.balance = Some(bal("CNY", "135.70"));
     let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
     let screen = draw(&mut app, &mut term);
@@ -435,6 +440,7 @@ fn status_line_money_readouts_never_mix_currencies_silently() {
     // Set the price currency to CNY (and use DeepSeek's CNY list) and the
     // readouts line up in one currency, with no tags.
     set_prices(&mut app, "CNY", 1.0, 2.0);
+    respend(&mut app);
     let screen = draw(&mut app, &mut term);
     assert!(
         screen.contains("¥0.20 · 150.0k tok"),
@@ -446,6 +452,7 @@ fn status_line_money_readouts_never_mix_currencies_silently() {
     // A USD account with the default prices reads plainly, as before: no
     // currency tags, because there is nothing to disambiguate.
     set_prices(&mut app, "USD", 0.14, 0.28);
+    respend(&mut app);
     app.balance = Some(bal("USD", "12.34"));
     let screen = draw(&mut app, &mut term);
     assert!(screen.contains("$0.03 · 150.0k tok"), "cost:\n{screen}");
@@ -463,8 +470,8 @@ fn status_line_money_readouts_never_mix_currencies_silently() {
     );
 
     // Sub-cent sessions keep four decimals so a short turn isn't "$0.00".
-    app.sess_prompt = 10_000;
-    app.sess_completion = 0;
+    app.reset_session_counters();
+    app.add_spent(crate::money::Spent { prompt: 10_000, ..Default::default() });
     let screen = draw(&mut app, &mut term);
     assert!(
         screen.contains("$0.0014 · 10.0k tok"),
