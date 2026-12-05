@@ -20,6 +20,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
+use std::time::Duration;
 
 /// `haikucode --askpass <sock> [prompt...]`: the helper sudo executes. It connects
 /// to the running haikucode, hands over the prompt sudo gave us, reads the password
@@ -64,8 +65,13 @@ pub fn setup(ui: Sender<UiEvent>) {
     }
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
 
-    let sock = dir.join("askpass.sock");
-    let _ = std::fs::remove_file(&sock); // clear a stale socket from a prior run
+    // Per-process socket and helper: one shared `askpass.sock` meant a
+    // second instance unlinked the first one's socket and took over its sudo
+    // prompts. Leftovers of instances that died are cleared here instead.
+    remove_stale(&dir, pid_alive);
+    let pid = std::process::id();
+    let sock = dir.join(format!("askpass-{pid}.sock"));
+    let _ = std::fs::remove_file(&sock); // our own pid's, from a crashed run
     let listener = match UnixListener::bind(&sock) {
         Ok(l) => l,
         Err(_) => return,
@@ -73,7 +79,7 @@ pub fn setup(ui: Sender<UiEvent>) {
     let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
 
     // askpass helper: re-exec haikucode in --askpass mode, forwarding sudo's prompt.
-    let askpass = dir.join("askpass.sh");
+    let askpass = dir.join(format!("askpass-{pid}.sh"));
     let script = format!(
         "#!/bin/sh\nexec '{}' --askpass '{}' \"$@\"\n",
         exe.display(),
@@ -122,10 +128,11 @@ pub fn setup(ui: Sender<UiEvent>) {
 /// Serve one askpass request: read the prompt sudo gave us, ask the UI thread
 /// for the password, and write the answer back (empty line = user cancelled).
 fn handle_conn(stream: UnixStream, ui: &Sender<UiEvent>) {
-    let mut prompt = String::new();
-    if BufReader::new(&stream).read_line(&mut prompt).is_err() {
-        return;
-    }
+    // Connections are served one at a time, so a client that connects and
+    // sends nothing must not hold up every later sudo prompt.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let Some(prompt) = read_prompt(&stream) else { return };
     let (tx, rx) = mpsc::channel::<Option<String>>();
     if ui
         .send(UiEvent::PasswordRequest { prompt: prompt.trim().to_string(), reply: tx })
@@ -137,8 +144,47 @@ fn handle_conn(stream: UnixStream, ui: &Sender<UiEvent>) {
     let _ = writeln!(&stream, "{pw}");
 }
 
+/// The prompt line a helper sends, capped at 4 KB. None on a timeout, an
+/// error, or a connection that closed without a full line (nothing to ask).
+fn read_prompt(stream: &UnixStream) -> Option<String> {
+    let mut line = Vec::new();
+    let (n, _) = crate::proc::read_line_capped(&mut BufReader::new(stream), &mut line, 4096).ok()?;
+    (n > 0 && line.ends_with(b"\n")).then(|| String::from_utf8_lossy(&line).into_owned())
+}
+
+/// Delete the `askpass-<pid>.sock` / `.sh` files of instances that are gone.
+fn remove_stale(dir: &Path, alive: impl Fn(u32) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("askpass-"))
+            .and_then(|n| n.strip_suffix(".sock").or_else(|| n.strip_suffix(".sh")))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() && !alive(pid) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Whether process `pid` exists (signal 0 checks without sending anything;
+/// EPERM means it exists but isn't ours).
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    // SAFETY: kill with signal 0 only performs the existence/permission check.
+    let sent = unsafe { libc::kill(pid, 0) } == 0;
+    sent || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Write an executable script atomically: the sudo shim is shared by every
+/// instance, and an in-place rewrite would let a concurrent `sudo` exec a
+/// half-written file.
 fn write_exec(path: &Path, contents: &str, mode: u32) -> bool {
-    if std::fs::write(path, contents).is_err() {
+    if crate::config::atomic_write(path, contents.as_bytes()).is_err() {
         return false;
     }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).is_ok()
@@ -150,4 +196,46 @@ fn find_sudo() -> Option<PathBuf> {
         .map(Path::new)
         .find(|p| p.exists())
         .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_files_of_dead_instances_are_removed_and_live_ones_kept() {
+        let dir = std::env::temp_dir().join(format!("haikucode-askpass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = std::process::id();
+        for name in ["askpass-111.sock", "askpass-111.sh", "askpass-222.sock", &format!("askpass-{me}.sock"), "askpass.sock", "askpass-x.sh"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        remove_stale(&dir, |pid| pid == 222);
+        let mut left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let mut want = vec!["askpass-222.sock".to_string(), format!("askpass-{me}.sock"), "askpass-x.sh".into(), "askpass.sock".into()];
+        want.sort();
+        assert_eq!(left, want);
+        assert!(pid_alive(me));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client that connects and sends nothing (or hangs up) gets no prompt
+    /// and doesn't hold the listener past the read deadline.
+    #[test]
+    fn prompt_needs_a_full_line() {
+        let (a, b) = UnixStream::pair().unwrap();
+        drop(b);
+        assert_eq!(read_prompt(&a), None);
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(b"[sudo] password for me:\n").unwrap();
+        assert_eq!(read_prompt(&a).as_deref(), Some("[sudo] password for me:\n"));
+        let (a, _b) = UnixStream::pair().unwrap();
+        a.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(read_prompt(&a), None);
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
 }
