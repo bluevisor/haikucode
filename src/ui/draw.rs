@@ -217,7 +217,7 @@ impl App {
                 let mut start = self.wiz_cursor;
                 let mut used = 0;
                 for c in shown.chars().take(self.wiz_cursor).collect::<Vec<_>>().into_iter().rev() {
-                    let width = if self.single_width { 1 } else { unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) };
+                    let width = if self.term.single_width { 1 } else { unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) };
                     if used + width >= available { break; }
                     used += width;
                     start -= 1;
@@ -226,10 +226,10 @@ impl App {
                 let cursor_char = shown.chars().nth(self.wiz_cursor).unwrap_or(' ').to_string();
                 let after: String = shown.chars().skip(self.wiz_cursor + 1).collect();
                 let w = area.width.max(1) as usize;
-                let mut lines: Vec<Line> = helpers::question_lines(&title, w, self.single_width).into_iter()
+                let mut lines: Vec<Line> = helpers::question_lines(&title, w, self.term.single_width).into_iter()
                     .map(|s| Line::from(Span::styled(s, Style::default().fg(self.palette.accent)))).collect();
                 let hint_color = if error.is_some() { Color::Red } else { self.dim_text() };
-                for s in helpers::question_lines(error.as_deref().unwrap_or(&hint), w, self.single_width) {
+                for s in helpers::question_lines(error.as_deref().unwrap_or(&hint), w, self.term.single_width) {
                     lines.push(Line::from(Span::styled(s, Style::default().fg(hint_color))));
                 }
                 lines.push(Line::from(vec![
@@ -238,7 +238,7 @@ impl App {
                         Span::styled(cursor_char, Style::default().fg(self.palette.accent).add_modifier(Modifier::REVERSED)),
                         Span::styled(after, Style::default().fg(self.palette.accent)),
                     ]));
-                for s in helpers::question_lines(Self::WIZARD_CONTROLS, w, self.single_width) {
+                for s in helpers::question_lines(Self::WIZARD_CONTROLS, w, self.term.single_width) {
                     lines.push(Line::from(Span::styled(s, Style::default().fg(self.dim_text()))));
                 }
                 f.render_widget(Paragraph::new(lines), area);
@@ -263,7 +263,7 @@ impl App {
                 let wrap_w = self.question_wrap_w(area.width);
                 let lead_w = helpers::QUESTION_LEAD.chars().count();
                 let mut lines: Vec<Line> = Vec::new();
-                for (i, row) in helpers::question_lines(prompt, wrap_w, self.single_width)
+                for (i, row) in helpers::question_lines(prompt, wrap_w, self.term.single_width)
                     .into_iter()
                     .enumerate()
                 {
@@ -451,7 +451,7 @@ impl App {
             "ctx" => {
                 let frac = self.last_prompt_tokens as f64 / self.ctx_limit as f64;
                 let mut v = vec![Span::styled("ctx ", gray)];
-                v.extend(bar(frac, 8, self.palette.accent));
+                v.extend(bar(frac, 8, self.palette.accent, self.term.colors16));
                 v.push(Span::styled(format!(" {}%", (frac.clamp(0.0, 1.0) * 100.0).round() as u32), gray));
                 v
             }

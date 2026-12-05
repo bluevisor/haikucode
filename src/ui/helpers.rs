@@ -2,7 +2,7 @@
 //! transcript line rendering, and terminal-width queries.
 
 use super::palette::{self, Palette};
-use super::types::{BannerColor, Glyphs, Kind, is_16color_terminal};
+use super::types::{BannerColor, Glyphs, Kind, TermCaps};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -37,10 +37,9 @@ pub fn pad1(r: Rect) -> Rect {
 /// reads as one element. On a 16-color terminal the amber/red and the track are
 /// named ANSI colors instead: an RGB would be emitted as an escape sequence the
 /// console ignores, leaving the bar in whatever color was last set.
-pub fn bar(frac: f64, width: usize, accent: Color) -> Vec<Span<'static>> {
+pub fn bar(frac: f64, width: usize, accent: Color, sixteen: bool) -> Vec<Span<'static>> {
     let frac = frac.clamp(0.0, 1.0);
     let filled = (frac * width as f64).round() as usize;
-    let sixteen = is_16color_terminal();
     let fill = if frac < 0.8 {
         accent
     } else if frac < 0.95 {
@@ -629,10 +628,10 @@ pub fn render_tline(
     width: usize,
     g: Glyphs,
     p: &Palette,
-    single_width: bool,
+    term: &TermCaps,
 ) {
     for (i, raw) in text.split('\n').enumerate() {
-        render_one_line(out, kind, raw, lead && i == 0, color, width, g, p, single_width);
+        render_one_line(out, kind, raw, lead && i == 0, color, width, g, p, term);
     }
 }
 
@@ -646,21 +645,22 @@ fn render_one_line(
     width: usize,
     g: Glyphs,
     p: &Palette,
-    single_width: bool,
+    term: &TermCaps,
 ) {
-    let text = &*clean_text(text, single_width);
+    let text = &*clean_text(text, term.single_width);
+    let sixteen = term.colors16;
     let (indent, glyph) = layout(kind, g);
     let (mut base, mut glyph_style) = palette::colors(kind, p);
     let mut art = None;
     if let Some(bc) = color {
-        let rainbow = if is_16color_terminal() { palette::APPLE_RAINBOW_16 } else { palette::APPLE_RAINBOW };
+        let rainbow = if sixteen { palette::APPLE_RAINBOW_16 } else { palette::APPLE_RAINBOW };
         let c = match bc {
             BannerColor::Fixed(c) => c,
-            BannerColor::Rainbow(i, _) => palette::banner_row_color(p, &rainbow, i, is_16color_terminal()),
+            BannerColor::Rainbow(i, _) => palette::banner_row_color(p, &rainbow, i, sixteen),
             BannerColor::Accent => p.accent,
         };
         if let BannerColor::Rainbow(i, half) = bc {
-            let below = palette::banner_row_color(p, &rainbow, i + 1, is_16color_terminal());
+            let below = palette::banner_row_color(p, &rainbow, i + 1, sixteen);
             art = Some((c, half.then_some(below)));
         }
         base = base.fg(c);
@@ -703,7 +703,7 @@ fn render_one_line(
         }
         let used = prefix_w + piece.chars().count();
         match art {
-            Some((top, bottom)) => spans.extend(art_spans(&piece, top, bottom, p.bg, base)),
+            Some((top, bottom)) => spans.extend(art_spans(&piece, top, bottom, p.bg, base, sixteen)),
             None => spans.push(Span::styled(piece, base)),
         }
         // Extend the gray band to the full width.
@@ -720,8 +720,8 @@ fn render_one_line(
 /// `░` shadow as background-colored spaces: fonts draw block elements at their
 /// own widths (Haiku Terminal's fallback glyph is wider than a cell, so the
 /// logo smeared across the line); a space is one cell everywhere.
-fn art_spans(piece: &str, top: Color, bottom: Option<Color>, bg: Color, base: Style) -> Vec<Span<'static>> {
-    let shadow = palette::shadow_color(top, bg, is_16color_terminal());
+fn art_spans(piece: &str, top: Color, bottom: Option<Color>, bg: Color, base: Style, sixteen: bool) -> Vec<Span<'static>> {
+    let shadow = palette::shadow_color(top, bg, sixteen);
     let cell = |ch: char| match (ch, bottom) {
         ('█', Some(b)) => ('▀', Style::default().fg(top).bg(b)),
         ('▀', Some(_)) => ('▀', Style::default().fg(top)),
@@ -878,6 +878,21 @@ fn base64(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// A truecolor Unicode terminal, whatever this test process's TERM says.
+    fn test_term() -> TermCaps {
+        TermCaps::from_env(|k| (k == "TERM").then(|| "xterm-256color".to_string()), crate::platform::Os::Linux)
+    }
+
+    /// The 16-color console gets named ANSI colors, never an RGB escape it
+    /// would ignore; truecolor keeps the shades.
+    #[test]
+    fn the_context_bar_snaps_to_ansi_on_a_16_color_console() {
+        let bg = |spans: &[Span<'static>]| spans.iter().map(|s| s.style.bg.unwrap()).collect::<Vec<_>>();
+        assert_eq!(bg(&bar(0.97, 8, Color::Cyan, true)), vec![Color::Red]);
+        assert_eq!(bg(&bar(0.5, 8, Color::Cyan, true)), vec![Color::Cyan, Color::Black]);
+        assert!(matches!(bg(&bar(0.97, 8, Color::Cyan, false))[0], Color::Rgb(..)));
+    }
+
     /// A selection copies the cells that were drawn: wide characters once
     /// (their second cell is empty), trailing blanks trimmed, rows in reading
     /// order whichever end the drag started from.
@@ -923,7 +938,7 @@ mod tests {
     fn logo_cell_rows_render_as_colored_cells_not_block_glyphs() {
         let p = palette::palette_by_name("Rainbow");
         let mut out = Vec::new();
-        render_tline(&mut out, Kind::Banner, " ██ ░░x", false, Some(BannerColor::Rainbow(0, false)), 80, super::super::types::GLYPHS_U, &p, false);
+        render_tline(&mut out, Kind::Banner, " ██ ░░x", false, Some(BannerColor::Rainbow(0, false)), 80, super::super::types::GLYPHS_U, &p, &test_term());
         let spans = &out[0].spans;
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "      x");
@@ -935,7 +950,7 @@ mod tests {
     fn logo_half_rows_color_each_pixel_row() {
         let p = palette::palette_by_name("Rainbow");
         let mut out = Vec::new();
-        render_tline(&mut out, Kind::Banner, " ██ ▄x", false, Some(BannerColor::Rainbow(0, true)), 80, super::super::types::GLYPHS_U, &p, false);
+        render_tline(&mut out, Kind::Banner, " ██ ▄x", false, Some(BannerColor::Rainbow(0, true)), 80, super::super::types::GLYPHS_U, &p, &test_term());
         let spans = &out[0].spans;
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, " ▀▀ ▄x");

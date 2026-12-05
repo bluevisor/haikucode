@@ -40,7 +40,7 @@ impl App {
             out.push(self.brief_row(label, text, width, false));
         }
         for t in &self.transcript[cut..end] {
-            render_tline(out, t.kind, &t.text, t.lead, t.color, width, self.glyphs, &self.palette, self.single_width);
+            render_tline(out, t.kind, &t.text, t.lead, t.color, width, self.glyphs, &self.palette, &self.term);
         }
         end
     }
@@ -55,14 +55,14 @@ impl App {
         // The pane is 2 columns narrower than the terminal the banner used to be
         // sized from (term width − 4), so keep the same 2-column margin.
         let w = width.saturating_sub(2).max(8);
-        for bl in banner_lines(w, self.ascii, &self.banner_status) {
+        for bl in banner_lines(w, &self.term, &self.banner_status) {
             let (kind, color) = match bl.role {
                 BRole::Art(i, half) => (Kind::Banner, Some(BannerColor::Rainbow(i, half))),
                 BRole::Version => (Kind::Banner, None),
                 BRole::Tagline => (Kind::BannerDim, None),
                 BRole::Frame | BRole::Data => (Kind::BannerDim, Some(BannerColor::Accent)),
             };
-            render_tline(out, kind, &bl.text, false, color, width, self.glyphs, &self.palette, self.single_width);
+            render_tline(out, kind, &bl.text, false, color, width, self.glyphs, &self.palette, &self.term);
         }
     }
 
@@ -138,7 +138,7 @@ impl App {
         let action = self.current_activity.as_deref().unwrap_or({
             if self.live.is_empty() { "Thinking…" } else { "Writing response…" }
         });
-        let action = helpers::clean_text(action, self.single_width);
+        let action = helpers::clean_text(action, self.term.single_width);
         let action = action.split_whitespace().collect::<Vec<_>>().join(" ");
         let hint = if width >= 70 { " · Esc to interrupt · Enter queues" } else { "" };
         let room = width.saturating_sub(self.str_w(&elapsed) + self.str_w(hint));
@@ -254,7 +254,7 @@ impl App {
     /// The theme's prompt with its marker showing the agent's activity.
     pub(super) fn prompt_str(&self) -> String {
         let base = self.palette.prompt.unwrap_or(self.glyphs.prompt);
-        activity::prompt_for(base, self.activity(), !self.ascii && !self.single_width)
+        activity::prompt_for(base, self.activity(), !self.ascii && !self.term.single_width)
     }
 
     /// Width of the prompt. Taken from the theme's own prompt: the activity
@@ -300,14 +300,14 @@ impl App {
                 let hint = self.wizard.as_ref().and_then(|d| d.error.as_deref()).unwrap_or(&hint);
                 let w = width.saturating_sub(2).max(1) as usize;
                 [title.as_str(), hint, Self::WIZARD_CONTROLS].iter()
-                    .map(|text| helpers::question_lines(text, w, self.single_width).len() as u16)
+                    .map(|text| helpers::question_lines(text, w, self.term.single_width).len() as u16)
                     .sum::<u16>() + 1
             }
             Mode::Question { prompt } => {
                 let rows = helpers::question_lines(
                     prompt,
                     self.question_wrap_w(width.saturating_sub(2)),
-                    self.single_width,
+                    self.term.single_width,
                 )
                 .len();
                 rows as u16 + 1
@@ -331,7 +331,7 @@ impl App {
             Span::styled(format!(" {} ", self.cwd_label), Style::default().fg(self.palette.accent).add_modifier(Modifier::BOLD)),
         ];
         if let Some((branch, dirty)) = self.git_head.clone() {
-            let dot = if self.ascii || self.single_width { "*" } else { "●" };
+            let dot = if self.ascii || self.term.single_width { "*" } else { "●" };
             let dot_color = if dirty { self.palette.code } else { self.palette.diff_add };
             title_spans.push(Span::styled(
                 format!("{branch} "),
@@ -393,9 +393,9 @@ impl App {
             if t.kind == Kind::BannerBlock {
                 self.render_banner(&mut out, width);
             } else if t.kind == Kind::Assistant {
-                render_message(&mut out, &t.text, t.lead, width, self.glyphs, &self.palette, self.single_width);
+                render_message(&mut out, &t.text, t.lead, width, self.glyphs, &self.palette, self.term.single_width);
             } else {
-                render_tline(&mut out, t.kind, &t.text, t.lead, t.color, width, self.glyphs, &self.palette, self.single_width);
+                render_tline(&mut out, t.kind, &t.text, t.lead, t.color, width, self.glyphs, &self.palette, &self.term);
             }
         }
         self.disp_cache = out;
@@ -429,7 +429,7 @@ impl App {
                 out.push(Line::default());
             }
             if self.settings.show_thinking {
-                render_tline(&mut out, Kind::Reasoning, &self.live_reasoning, true, None, width, self.glyphs, &self.palette, self.single_width);
+                render_tline(&mut out, Kind::Reasoning, &self.live_reasoning, true, None, width, self.glyphs, &self.palette, &self.term);
             } else {
                 out.push(self.brief_row("", &self.live_reasoning, width, true));
             }
@@ -439,7 +439,7 @@ impl App {
             if prev.is_some_and(|p| needs_sep(p, Kind::Assistant)) {
                 out.push(Line::default());
             }
-            render_message(&mut out, &self.live, true, width, self.glyphs, &self.palette, self.single_width);
+            render_message(&mut out, &self.live, true, width, self.glyphs, &self.palette, self.term.single_width);
         }
         out
     }
@@ -451,7 +451,7 @@ impl App {
         let room = width.saturating_sub(2 + prefix.len());
         let text = if gist { brief::gist(text, room) } else { brief::clip(text, room) };
         let mut out = Vec::new();
-        render_tline(&mut out, Kind::Reasoning, &format!("{prefix}{text}"), true, None, width, self.glyphs, &self.palette, self.single_width);
+        render_tline(&mut out, Kind::Reasoning, &format!("{prefix}{text}"), true, None, width, self.glyphs, &self.palette, &self.term);
         out.truncate(1);
         out.pop().unwrap_or_default()
     }

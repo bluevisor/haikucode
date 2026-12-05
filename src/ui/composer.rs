@@ -90,7 +90,7 @@ impl App {
             c
         } else if c.is_control() {
             return;
-        } else if self.single_width && unicode_width::UnicodeWidthChar::width(c) != Some(1) {
+        } else if self.term.single_width && unicode_width::UnicodeWidthChar::width(c) != Some(1) {
             // The framebuffer console draws every glyph in one cell; a wide
             // char here would desync the grid exactly like it would in the
             // transcript (see clean_text), so it gets the same placeholder.
@@ -109,7 +109,7 @@ impl App {
         match c {
             '\t' => TAB_W,
             '\n' => 0,
-            _ if self.single_width => 1,
+            _ if self.term.single_width => 1,
             _ => unicode_width::UnicodeWidthChar::width(c).unwrap_or(0),
         }
     }

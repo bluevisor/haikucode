@@ -76,26 +76,80 @@ pub const GLYPHS_A: Glyphs = Glyphs {
     rounded: false,
 };
 
-/// Choose a glyph set. ASCII for dumb terminals, or when forced via
-/// HAIKUCODE_ASCII=1; Unicode otherwise (or forced via HAIKUCODE_UNICODE=1).
-/// TERM=linux stays Unicode: the framebuffer console renders the glyphs we
-/// use at single-cell width (set HAIKUCODE_ASCII=1 on consoles whose font
-/// doesn't cover them).
-pub fn detect_ascii() -> bool {
-    if std::env::var("HAIKUCODE_UNICODE").is_ok() {
-        return false;
-    }
-    if std::env::var("HAIKUCODE_ASCII").is_ok() {
-        return true;
-    }
-    matches!(std::env::var("TERM").as_deref(), Ok("dumb") | Ok("vt100") | Ok("") | Err(_))
+/// What this terminal can display and report, worked out once at startup
+/// (pattern D) instead of re-reading TERM/COLORTERM wherever a frame, a theme
+/// switch or a progress bar needed to know. Tests build one explicitly, so
+/// the UI never depends on the environment it happens to run in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermCaps {
+    /// ASCII glyphs and frames instead of Unicode: dumb terminals, or forced
+    /// with HAIKUCODE_ASCII=1 (HAIKUCODE_UNICODE=1 forces Unicode). TERM=linux
+    /// stays Unicode: the framebuffer console renders the glyphs we use at
+    /// single-cell width (set HAIKUCODE_ASCII=1 on consoles whose font
+    /// doesn't cover them).
+    pub ascii: bool,
+    /// Every glyph is drawn in one cell (ASCII mode, or the Linux framebuffer
+    /// console), so wide chars must be replaced before they desync the grid.
+    pub single_width: bool,
+    /// Only the 16 ANSI colors: the Pi's console ignores an `Rgb` escape and
+    /// keeps whatever color was last set, so themes are snapped to ANSI.
+    pub colors16: bool,
+    /// Capture the mouse (see `want_mouse_capture`).
+    pub mouse: bool,
+    /// The terminal answered the Kitty keyboard-protocol probe, so modified
+    /// keys arrive unambiguously. Only the terminal can say: `setup_terminal`
+    /// fills it in; `from_env` leaves it false.
+    pub kitty_keys: bool,
+    /// The Unicode logo may use `▀`/`▄` half blocks (the platform table's
+    /// call: Haiku Terminal's font smears them).
+    pub half_blocks: bool,
+    /// Clear the screen when leaving: the same terminals that get the ASCII
+    /// fallback (a bare console), where the alternate screen can't be relied
+    /// on to restore what was there.
+    pub clear_on_exit: bool,
 }
 
-/// True when the terminal likely has only 16 colors (Linux console without truecolor).
-pub fn is_16color_terminal() -> bool {
-    // COLORTERM=truecolor or COLORTERM=24bit means true color support.
-    !matches!(std::env::var("COLORTERM").as_deref(), Ok("truecolor") | Ok("24bit"))
-        && matches!(std::env::var("TERM").as_deref(), Ok("linux") | Ok("dumb") | Ok("vt100"))
+impl TermCaps {
+    /// Build from an environment lookup (`std::env::var` in the app, a map in
+    /// tests) and the OS.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>, os: crate::platform::Os) -> TermCaps {
+        let term = get("TERM");
+        let term = term.as_deref();
+        let ascii = if get("HAIKUCODE_UNICODE").is_some() {
+            false
+        } else if get("HAIKUCODE_ASCII").is_some() {
+            true
+        } else {
+            matches!(term, Some("dumb" | "vt100" | "") | None)
+        };
+        // COLORTERM=truecolor or 24bit means true color support, whatever TERM says.
+        let truecolor = matches!(get("COLORTERM").as_deref(), Some("truecolor" | "24bit"));
+        TermCaps {
+            ascii,
+            single_width: ascii || term == Some("linux"),
+            colors16: !truecolor && matches!(term, Some("linux" | "dumb" | "vt100")),
+            mouse: want_mouse_capture(get("HAIKUCODE_MOUSE").as_deref()),
+            kitty_keys: false,
+            half_blocks: crate::platform::caps(os).half_blocks,
+            clear_on_exit: ascii,
+        }
+    }
+
+    /// This process's terminal.
+    pub fn detect() -> TermCaps {
+        TermCaps::from_env(|k| std::env::var(k).ok(), crate::platform::CURRENT)
+    }
+}
+
+/// Capture wheel events by default in every terminal, including Warp, so the
+/// terminal cannot translate them into Up/Down keys that navigate input history.
+/// Explicit HAIKUCODE_MOUSE=0/false/off/no opts out of application mouse handling.
+pub fn want_mouse_capture(override_env: Option<&str>) -> bool {
+    match override_env.map(str::to_ascii_lowercase).as_deref() {
+        Some("1") | Some("true") | Some("on") | Some("yes") => true,
+        Some("0") | Some("false") | Some("off") | Some("no") => false,
+        _ => true,
+    }
 }
 
 /// Slash commands with the one-line description shown in the `/` palette.
@@ -424,11 +478,11 @@ impl Picker {
     }
 }
 
-/// What the UI starts from that isn't a setting: the terminal's glyph mode
+/// What the UI starts from that isn't a setting: the terminal's capabilities
 /// and the shared permission flag. Everything else (model, theme, window,
 /// brief view, status row) is read from `settings`.
 pub struct UiConfig {
-    pub ascii: bool,
+    pub term: TermCaps,
     pub perm: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// The UI's copy of the config; every change goes through `App::patch`.
     pub settings: crate::config::Config,
@@ -500,6 +554,36 @@ mod picker_tests {
             action: PickAction::Model,
             hint: None,
         }
+    }
+
+    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn term_caps_come_from_the_environment_once() {
+        use crate::platform::Os;
+        let xterm = TermCaps::from_env(env(&[("TERM", "xterm-256color")]), Os::Linux);
+        assert!(!xterm.ascii && !xterm.single_width && !xterm.colors16 && xterm.mouse && !xterm.clear_on_exit);
+        assert!(xterm.half_blocks && !xterm.kitty_keys);
+
+        // The Pi's framebuffer console: Unicode glyphs, one cell each, 16 colors.
+        let console = TermCaps::from_env(env(&[("TERM", "linux")]), Os::Linux);
+        assert!(!console.ascii && console.single_width && console.colors16);
+        let truecolor = TermCaps::from_env(env(&[("TERM", "linux"), ("COLORTERM", "truecolor")]), Os::Linux);
+        assert!(!truecolor.colors16);
+
+        // No TERM at all, or a dumb one: ASCII, and the screen is cleared on exit.
+        for vars in [&[][..], &[("TERM", "dumb")][..], &[("TERM", "vt100")][..], &[("TERM", "")][..]] {
+            let c = TermCaps::from_env(env(vars), Os::Mac);
+            assert!(c.ascii && c.single_width && c.clear_on_exit, "{vars:?}");
+        }
+        // The overrides, Unicode winning over ASCII.
+        assert!(TermCaps::from_env(env(&[("TERM", "xterm"), ("HAIKUCODE_ASCII", "1")]), Os::Mac).ascii);
+        assert!(!TermCaps::from_env(env(&[("HAIKUCODE_UNICODE", "1"), ("HAIKUCODE_ASCII", "1")]), Os::Mac).ascii);
+        assert!(!TermCaps::from_env(env(&[("TERM", "xterm"), ("HAIKUCODE_MOUSE", "off")]), Os::Mac).mouse);
+        // Half blocks are the platform's call.
+        assert!(!TermCaps::from_env(env(&[("TERM", "xterm")]), Os::Haiku).half_blocks);
     }
 
     #[test]

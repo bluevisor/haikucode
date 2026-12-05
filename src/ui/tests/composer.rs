@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn composer_layout_wraps_and_places_the_cursor_by_display_width() {
     let mut app = App::new(test_ui_config(), Vec::new());
-    app.single_width = false;
+    app.term.single_width = false;
     // 日本語 are 2 cells each: 日本 (4) fits in 5, 語 (2) would overflow → wraps.
     app.input = "日本語abc".to_string();
     app.cursor = app.char_len();
@@ -37,7 +37,7 @@ fn composer_layout_wraps_and_places_the_cursor_by_display_width() {
 #[test]
 fn the_caret_lands_on_the_glyph_after_wide_characters() {
     let mut app = App::new(test_ui_config(), Vec::new());
-    app.single_width = false;
+    app.term.single_width = false;
     app.palette.cursor = crate::ui::types::CursorKind::Caret;
     app.mode = Mode::Idle;
     app.input = "日本a".to_string();
@@ -53,7 +53,7 @@ fn the_caret_lands_on_the_glyph_after_wide_characters() {
 #[test]
 fn single_width_terminals_get_a_placeholder_for_wide_glyphs() {
     let mut app = App::new(test_ui_config(), Vec::new());
-    app.single_width = true;
+    app.term.single_width = true;
     app.on_paste("a日b".to_string());
     assert_eq!(app.input, "a?b");
     assert_eq!(app.cell_w('日'), 1);
@@ -333,7 +333,7 @@ fn a_newline_key_never_splits_a_word() {
 #[test]
 fn composer_wraps_at_word_boundaries() {
     let mut app = App::new(test_ui_config(), Vec::new());
-    app.single_width = true;
+    app.term.single_width = true;
     app.input = "hello world foo".into();
     app.cursor = app.char_len();
     let l = app.layout_input(10);
