@@ -247,7 +247,7 @@ impl App {
                 }
                 if let Some(model) = model_pick {
                     let _ = h.cmd_tx.send(WorkerCmd::SetModel(model.clone()));
-                    if let Some(mut d) = self.wizard.take().filter(|d| d.waiting_models) {
+                    if let Some(mut d) = self.wizard.take().filter(|d| d.phase == types::DraftPhase::WaitingModels) {
                         d.model = model;
                         self.wizard_done(d, h);
                     }
@@ -306,8 +306,8 @@ impl App {
         let Some(mut d) = self.wizard.take() else { return };
         d.error = None;
         match action {
-            Some(PickAction::Model) if d.waiting_models => self.wizard_done(d, h),
-            Some(PickAction::Auth) if d.adding => {
+            Some(PickAction::Model) if d.phase == types::DraftPhase::WaitingModels => self.wizard_done(d, h),
+            Some(PickAction::Auth) if d.kind.custom() => {
                 self.wizard = Some(d);
                 self.ask(ProviderStep::BaseUrl);
             }

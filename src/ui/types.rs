@@ -285,27 +285,62 @@ pub enum AuthChoice {
     NoKey,
 }
 
+/// Which provider the `/provider` wizard is setting up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftKind {
+    /// A known provider (a preset or a saved custom one): sign-in and model.
+    #[default]
+    Preset,
+    /// A new custom provider: name, address, sign-in and model.
+    NewCustom,
+    /// A saved custom provider: keeps its name, starts at its address.
+    EditCustom,
+}
+
+impl DraftKind {
+    /// Adding or editing a custom provider (it has name/address steps).
+    pub fn custom(self) -> bool {
+        self != DraftKind::Preset
+    }
+}
+
+/// What committing the wizard does to the provider's saved API key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum KeyEdit {
+    /// Leave it as it is.
+    #[default]
+    Keep,
+    /// Save this key.
+    Set(String),
+    /// Remove it (No key on a server that had one).
+    Clear,
+}
+
+/// Where the wizard is, between its typed and picked steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftPhase {
+    /// Asking the user (a typed step or a picker).
+    #[default]
+    Collecting,
+    /// A browser sign-in is in flight.
+    SigningIn,
+    /// Set up and switched; waiting on the server's model list.
+    WaitingModels,
+}
+
 /// What the `/provider` wizard has collected so far.
 #[derive(Clone, Debug, Default)]
 pub struct ProviderDraft {
-    /// True while adding or editing a custom provider; false when setting up a known one.
-    pub adding: bool,
-    /// Editing a saved provider keeps its name and starts at its address.
-    pub editing: bool,
-    /// An explicit '-' answer removes the saved key on commit.
-    pub clear_key: bool,
+    pub kind: DraftKind,
+    pub phase: DraftPhase,
+    pub key: KeyEdit,
     pub name: String,
     pub base_url: String,
-    pub api_key: String,
     pub model: String,
     /// The sign-in method chosen.
     pub method: AuthMethod,
     /// The sign-in step's rows, parallel to its picker's items.
     pub choices: Vec<AuthChoice>,
-    /// A browser sign-in is in flight.
-    pub signing_in: bool,
-    /// Set up and switched; waiting on the server's model list.
-    pub waiting_models: bool,
     /// Why the last answer was refused, shown under the prompt.
     pub error: Option<String>,
 }
@@ -466,6 +501,12 @@ mod picker_tests {
             action: PickAction::Model,
             hint: None,
         }
+    }
+
+    #[test]
+    fn only_custom_drafts_have_name_and_address_steps() {
+        assert!(!DraftKind::Preset.custom());
+        assert!(DraftKind::NewCustom.custom() && DraftKind::EditCustom.custom());
     }
 
     #[test]

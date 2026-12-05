@@ -91,11 +91,11 @@ impl App {
                     .collect();
             }
             UiEvent::McpPromptReady { shown, text } => self.send_prompt_as(shown, text, h),
-            UiEvent::ModelList(ids) if self.wizard.as_ref().is_some_and(|d| d.waiting_models) => {
+            UiEvent::ModelList(ids) if self.wizard.as_ref().is_some_and(|d| d.phase == types::DraftPhase::WaitingModels) => {
                 self.last_models = ids.clone();
                 self.wizard_models(ids);
             }
-            UiEvent::ModelListFailed(e) if self.wizard.as_ref().is_some_and(|d| d.waiting_models) => {
+            UiEvent::ModelListFailed(e) if self.wizard.as_ref().is_some_and(|d| d.phase == types::DraftPhase::WaitingModels) => {
                 self.wizard_models_failed(&e);
             }
             UiEvent::ModelListFailed(e) => self.push(Kind::ErrorK, format!("could not fetch models: {e}")),

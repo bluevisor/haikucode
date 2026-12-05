@@ -1,4 +1,5 @@
 use super::*;
+use types::{DraftKind, DraftPhase, KeyEdit};
 
 impl App {
     /// The label the `/provider` picker shows for adding a provider.
@@ -20,7 +21,7 @@ impl App {
     /// The wizard's place in its steps: "step 2 of 3" (a preset: provider,
     /// sign-in, model) or "step 3 of 4" (a new one: name, URL, sign-in, model).
     fn wizard_step(d: &ProviderDraft, step: usize) -> String {
-        if d.adding {
+        if d.kind.custom() {
             format!("step {step} of 4")
         } else {
             format!("step {} of 3", step.saturating_sub(1).max(1))
@@ -66,7 +67,7 @@ impl App {
     /// sign in to it.
     pub(super) fn provider_picked(&mut self, item: &str, _h: &Handles) {
         if item == Self::ADD_PROVIDER {
-            self.wizard = Some(ProviderDraft { adding: true, ..Default::default() });
+            self.wizard = Some(ProviderDraft { kind: DraftKind::NewCustom, ..Default::default() });
             self.ask(ProviderStep::Name);
             return;
         }
@@ -94,8 +95,7 @@ impl App {
         use crate::config::{auth_methods, coding_plan_label, key_tail, key_url, no_sub_reason, AuthMethod};
         use types::AuthChoice;
         let Some(mut d) = self.wizard.take() else { return };
-        d.signing_in = false;
-        d.waiting_models = false;
+        d.phase = DraftPhase::Collecting;
         let s = &self.settings;
         let name = d.name.clone();
         let saved_key = s.api_keys.get(&name).filter(|k| !k.is_empty()).map(|k| format!("…{}", key_tail(k)));
@@ -204,14 +204,13 @@ impl App {
             }
             AuthChoice::NoKey => {
                 d.method = AuthMethod::None;
-                d.api_key.clear();
                 // Don't keep a secret for a server that no longer uses it.
-                d.clear_key = self.settings.api_keys.get(&d.name).is_some_and(|k| !k.is_empty());
+                d.key = if self.settings.api_keys.contains_key(&d.name) { KeyEdit::Clear } else { KeyEdit::Keep };
                 self.commit_provider(d, h);
             }
             AuthChoice::SignIn => {
                 d.method = AuthMethod::Sub;
-                d.signing_in = true;
+                d.phase = DraftPhase::SigningIn;
                 let _ = h.cmd_tx.send(WorkerCmd::Login(d.name.clone()));
                 self.wizard = Some(d);
                 self.set_busy();
@@ -281,7 +280,7 @@ impl App {
         };
         self.picker = None;
         self.wizard = Some(ProviderDraft {
-            adding: true, editing: true, name: c.name, base_url: c.base_url, model: c.model,
+            kind: DraftKind::EditCustom, name: c.name, base_url: c.base_url, model: c.model,
             ..Default::default()
         });
         self.ask(ProviderStep::BaseUrl);
@@ -310,7 +309,7 @@ impl App {
                 self.cancel_wizard();
             }
             // Editing a saved server has no name step to go back to.
-            ProviderStep::BaseUrl if d.editing => {
+            ProviderStep::BaseUrl if d.kind == DraftKind::EditCustom => {
                 self.wizard = Some(d);
                 self.cancel_wizard();
             }
@@ -341,7 +340,7 @@ impl App {
                 ),
             ),
             ProviderStep::BaseUrl => (
-                format!("{}{who} · Base URL", if d.editing { "Edit " } else { "" }),
+                format!("{}{who} · Base URL", if d.kind == DraftKind::EditCustom { "Edit " } else { "" }),
                 format!(
                     "{} · the OpenAI-compatible endpoint, e.g. http://localhost:11434/v1 (not …/chat/completions) · Esc goes back",
                     Self::wizard_step(&d, 2)
@@ -420,7 +419,7 @@ impl App {
                     if let Some(c) = self.settings.custom_provider(&d.name).filter(|_| changed) {
                         d.base_url = c.base_url.clone();
                         d.model = c.model.clone();
-                        d.editing = true;
+                        d.kind = DraftKind::EditCustom;
                     }
                     self.wizard = Some(d);
                     self.ask(ProviderStep::BaseUrl);
@@ -448,7 +447,7 @@ impl App {
                 } else if key.chars().any(char::is_whitespace) {
                     retry(self, d, "that has spaces in it: paste just the key".into());
                 } else {
-                    d.api_key = key;
+                    d.key = KeyEdit::Set(key);
                     self.wiz_input.clear();
                     self.commit_provider(d, h);
                 }
@@ -474,7 +473,7 @@ impl App {
     /// server's list.
     fn commit_provider(&mut self, d: ProviderDraft, h: &Handles) {
         use crate::config::CustomProvider;
-        if d.adding {
+        if d.kind.custom() {
             let updated = self.settings.custom_provider(&d.name).is_some();
             self.patch(
                 ConfigPatch::AddProvider(CustomProvider {
@@ -489,19 +488,23 @@ impl App {
                 format!("{} provider {}: {}", if updated { "updated" } else { "added" }, d.name, d.base_url),
             );
         }
-        if d.clear_key {
-            self.patch(ConfigPatch::ClearKey(d.name.clone()), h);
-            self.push(Kind::Notice, format!("key removed for {}", d.name));
-        } else if !d.api_key.is_empty() {
-            self.patch(ConfigPatch::ProviderKey { provider: d.name.clone(), key: d.api_key.clone() }, h);
-            self.push(Kind::Notice, format!("key saved for {}", d.name));
+        match &d.key {
+            KeyEdit::Keep => {}
+            KeyEdit::Clear => {
+                self.patch(ConfigPatch::ClearKey(d.name.clone()), h);
+                self.push(Kind::Notice, format!("key removed for {}", d.name));
+            }
+            KeyEdit::Set(key) => {
+                self.patch(ConfigPatch::ProviderKey { provider: d.name.clone(), key: key.clone() }, h);
+                self.push(Kind::Notice, format!("key saved for {}", d.name));
+            }
         }
         // The method belongs to the provider: set it before switching, so
         // the switch already speaks the right way.
         self.patch(ConfigPatch::ProviderAuth { provider: d.name.clone(), mode: d.method.id().into() }, h);
         // Editing a server that isn't the active one saves it without
         // switching away from what's in use.
-        if d.editing && self.settings.provider != d.name && !d.model.is_empty() {
+        if d.kind == DraftKind::EditCustom && self.settings.provider != d.name && !d.model.is_empty() {
             self.wizard = None;
             self.wiz_input.clear();
             self.mode = Mode::Idle;
@@ -510,8 +513,8 @@ impl App {
         }
         self.switch_provider(d.name.clone(), d.base_url.clone(), d.model.clone(), h);
         let mut d = d;
-        d.api_key.clear();
-        d.waiting_models = true;
+        d.key = KeyEdit::Keep; // saved: don't keep the secret in the draft
+        d.phase = DraftPhase::WaitingModels;
         self.push(Kind::Notice, format!("loading {}'s models…", d.name));
         self.wizard = Some(d);
         self.pick_model(h);
@@ -580,12 +583,12 @@ impl App {
 
     /// A browser sign-in finished (or didn't).
     pub(super) fn on_signed_in(&mut self, provider: String, token: Option<crate::config::OAuthToken>, error: String, h: &Handles) {
-        let waiting = self.wizard.as_ref().is_some_and(|d| d.signing_in && d.name == provider);
+        let waiting = self.wizard.as_ref().is_some_and(|d| d.phase == DraftPhase::SigningIn && d.name == provider);
         if let Some(token) = token {
             self.settings.apply_patch(&ConfigPatch::SignedIn { provider: provider.clone(), token });
             self.push(Kind::Notice, format!("signed in with {}", crate::auth::sub_label(&provider)));
             if let Some(mut d) = self.wizard.take().filter(|_| waiting) {
-                d.signing_in = false;
+                d.phase = DraftPhase::Collecting;
                 self.clear_busy();
                 self.commit_provider(d, h);
             }
@@ -633,7 +636,7 @@ impl App {
         match words.as_slice() {
             [] => self.open_provider_picker(),
             ["add"] => {
-                self.wizard = Some(ProviderDraft { adding: true, ..Default::default() });
+                self.wizard = Some(ProviderDraft { kind: DraftKind::NewCustom, ..Default::default() });
                 self.ask(ProviderStep::Name);
             }
             ["edit"] => self.edit_provider(&self.settings.provider.clone()),
