@@ -31,10 +31,10 @@ impl App {
     }
 
     /// Commit the theme at `idx`: persist it and close the picker.
-    fn commit_theme(&mut self, idx: usize) {
+    fn commit_theme(&mut self, idx: usize, h: &Handles) {
         let name = THEMES[idx];
         self.set_palette(palette_by_name(name));
-        crate::config::Config::persist_theme(name);
+        self.patch(ConfigPatch::Theme(name.to_string()), h);
         self.push(Kind::Notice, format!("theme set to {name}"));
         self.mode = Mode::Idle;
     }
@@ -116,13 +116,9 @@ impl App {
             }
             6 => {
                 let next = if dir >= 0 { (self.perm() + 1) % 3 } else { (self.perm() + 2) % 3 };
-                self.set_perm(next);
+                self.set_perm(next, h);
             }
-            7 => {
-                let v = !self.settings.auto_commit;
-                self.settings.auto_commit = v;
-                let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::AutoCommit(v)));
-            }
+            7 => self.patch(ConfigPatch::AutoCommit(!self.settings.auto_commit), h),
             8 => {
                 let i = THEMES
                     .iter()
@@ -130,8 +126,7 @@ impl App {
                     .map(|i| cycle(i, THEMES.len()))
                     .unwrap_or(0);
                 self.set_palette(palette_by_name(THEMES[i]));
-                self.settings.theme = THEMES[i].to_string();
-                Config::persist_theme(THEMES[i]);
+                self.patch(ConfigPatch::Theme(THEMES[i].to_string()), h);
             }
             9 => self.mode = edit_with(self.ctx_limit.to_string()),
             10 => self.mode = edit_with(setting_max_tool_calls(self.settings.max_tool_calls.map_or(0, |n| n.get()))),
@@ -160,15 +155,12 @@ impl App {
         match row {
             1 => {
                 if !val.is_empty() {
-                    let v = val.trim_end_matches('/').to_string();
-                    self.settings.base_url = v.clone();
-                    let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::BaseUrl(v)));
+                    self.patch(ConfigPatch::BaseUrl(val.trim_end_matches('/').to_string()), h);
                 }
             }
             2 => {
                 if !val.is_empty() {
-                    self.model_info = val.clone();
-                    let _ = h.cmd_tx.send(WorkerCmd::SetModel(val));
+                    self.patch(ConfigPatch::Model(val), h);
                 }
             }
             3 => {
@@ -178,8 +170,7 @@ impl App {
                     self.push(Kind::Notice, "api key unchanged".to_string());
                     return;
                 }
-                self.settings.api_key = val.clone();
-                let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::ApiKey(val)));
+                self.patch(ConfigPatch::ApiKey(val), h);
             }
             9 => {
                 let Some(v) = context_window_setting(&val) else {
@@ -273,7 +264,7 @@ impl App {
                     None => {}
                 }
                 if let Some(model) = model_pick {
-                    let _ = h.cmd_tx.send(WorkerCmd::SetModel(model.clone()));
+                    self.patch(ConfigPatch::Model(model.clone()), h);
                     if let Some(mut d) = self.wizard.take().filter(|d| d.phase == types::DraftPhase::WaitingModels) {
                         d.model = model;
                         self.wizard_done(d, h);
@@ -346,7 +337,7 @@ impl App {
         }
     }
 
-    pub(super) fn on_key_themeselect(&mut self, key: KeyEvent, _h: &Handles) {
+    pub(super) fn on_key_themeselect(&mut self, key: KeyEvent, h: &Handles) {
         let (cursor, prev) = match &self.mode {
             Mode::ThemeSelect { cursor, prev } => (*cursor, prev.clone()),
             _ => return,
@@ -364,7 +355,7 @@ impl App {
                 let idx = (cursor + 1).min(THEMES.len() - 1);
                 self.preview_theme(idx, prev);
             }
-            KeyCode::Enter => self.commit_theme(cursor),
+            KeyCode::Enter => self.commit_theme(cursor, h),
             _ => {}
         }
     }
@@ -379,11 +370,10 @@ impl App {
     }
 
     /// Save `segments` (the default row when they equal it) and show them.
-    pub(super) fn set_statusline(&mut self, segments: Vec<String>) {
+    pub(super) fn set_statusline(&mut self, segments: Vec<String>, h: &Handles) {
         let default = segments.iter().map(String::as_str).eq(statusline::DEFAULT.iter().copied());
         let saved = if default { Vec::new() } else { segments.clone() };
-        crate::config::Config::persist_statusline(&saved);
-        self.settings.statusline = saved;
+        self.patch(ConfigPatch::Statusline(saved), h);
         self.statusline = segments;
         self.clock_min = -1;
         self.push(Kind::Notice, format!("status bar: {}", self.statusline.join(" ")));
@@ -397,7 +387,7 @@ impl App {
 
     /// Up/down move, Space toggles, Shift or Alt+Up/Down (or [ ]) move the
     /// row, Enter saves, Esc restores. The row previews every change.
-    pub(super) fn on_key_statusline(&mut self, key: KeyEvent) {
+    pub(super) fn on_key_statusline(&mut self, key: KeyEvent, h: &Handles) {
         let Mode::StatuslineSelect { cursor, items, .. } = &mut self.mode else { return };
         let n = items.len();
         let shift = key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
@@ -434,7 +424,7 @@ impl App {
             KeyCode::Enter => {
                 let chosen: Vec<String> = items.iter().filter(|(_, on)| *on).map(|(s, _)| s.clone()).collect();
                 self.mode = Mode::Idle;
-                self.set_statusline(chosen);
+                self.set_statusline(chosen, h);
                 return;
             }
             KeyCode::Esc => {
@@ -452,7 +442,7 @@ impl App {
         match row {
             0 => s.provider.clone(),
             1 => s.base_url.clone(),
-            2 => self.model_info.clone(),
+            2 => s.model.clone(),
             3 => {
                 if s.api_key.is_empty() {
                     "(not set)".to_string()

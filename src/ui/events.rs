@@ -102,7 +102,7 @@ impl App {
             UiEvent::SignedIn { provider, token } => self.on_signed_in(provider, Some(token), String::new(), h),
             UiEvent::SignInFailed { provider, error } => self.on_signed_in(provider, None, error, h),
             UiEvent::ModelList(ids) => {
-                let current = ids.iter().position(|m| *m == self.model_info);
+                let current = ids.iter().position(|m| *m == self.settings.model);
                 self.picker = Some(Picker {
                     title: "Pick a model (type to filter)".into(),
                     items: ids.clone(),
@@ -119,11 +119,6 @@ impl App {
                 }
                 self.last_models = ids;
                 self.mode = Mode::Select;
-            }
-            UiEvent::ModelChanged(m) => {
-                self.settings.model = m.clone();
-                self.settings.sync_active_custom();
-                self.model_info = m;
             }
             UiEvent::Usage(s) => {
                 self.last_prompt_tokens = s.prompt as u32;
@@ -263,6 +258,6 @@ impl App {
 
     #[allow(dead_code)]
     fn model_short(&self) -> &str {
-        self.model_info.rsplit('/').next().unwrap_or(&self.model_info)
+        self.settings.model.rsplit('/').next().unwrap_or(&self.settings.model)
     }
 }

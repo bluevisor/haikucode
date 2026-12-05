@@ -45,9 +45,7 @@ pub(super) fn sessions_subcommand(args: &[String], json: bool) -> i32 {
 pub(super) fn model_subcommand(cfg: &Config, arg: Option<String>) {
     let http = api::agent_http();
     if let Some(id) = arg {
-        let mut c = cfg.clone();
-        c.model = id.clone();
-        c.persist_model();
+        Config::persist_patch(&config::ConfigPatch::Model(id.clone()));
         println!("model set to {id}");
         return;
     }
@@ -74,9 +72,7 @@ pub(super) fn model_subcommand(cfg: &Config, arg: Option<String>) {
                 Ok(n) if n >= 1 && n <= ids.len() => ids[n - 1].clone(),
                 _ => sel.to_string(),
             };
-            let mut c = cfg.clone();
-            c.model = chosen.clone();
-            c.persist_model();
+            Config::persist_patch(&config::ConfigPatch::Model(chosen.clone()));
             println!("model set to {chosen}");
         }
         Ok(_) => println!("provider returned no models."),

@@ -427,7 +427,7 @@ impl App {
         let tokens = self.sess_prompt + self.sess_completion;
         match id {
             "model" => vec![Span::styled(
-                self.model_info.clone(),
+                self.settings.model.clone(),
                 Style::default().fg(self.palette.accent).add_modifier(Modifier::BOLD),
             )],
             "effort" if self.settings.reasoning != "auto" => {

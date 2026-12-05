@@ -1,10 +1,12 @@
-//! `ConfigPatch`: one `/config` change, applied live and mirrored to disk.
+//! `ConfigPatch`: one settings change, applied live and mirrored to disk,
+//! and what each one sets off in the worker (`PatchEffects`).
 
 use super::*;
 
-/// One settings change from the `/config` panel. The worker applies it to its
-/// live config and mirrors it to disk (each variant maps onto one field).
-#[derive(Clone)]
+/// One settings change. The UI applies it to its copy and sends it to the
+/// worker, which applies the same patch to its live config and mirrors it to
+/// disk — so the two copies and the file can't disagree on what a change does.
+#[derive(Clone, Debug)]
 pub enum ConfigPatch {
     Provider { provider: String, base_url: String, model: String },
     /// Add a custom provider, or replace the one with the same name.
@@ -36,6 +38,65 @@ pub enum ConfigPatch {
     SignOut(String),
     /// ISO code the price list is quoted in (see `Config::price_currency()`).
     PriceCurrency(String),
+    /// The model, on the active provider (remembered in its entry).
+    Model(String),
+    /// The theme name (`/theme`, the picker, the /config row).
+    Theme(String),
+    /// Full thinking and tool output (true) or brief summaries.
+    ShowThinking(bool),
+    /// The status row's segments; empty is the default row.
+    Statusline(Vec<String>),
+}
+
+/// What applying a patch sets off in the worker, beyond the config itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PatchEffects {
+    /// The system prompt's git instructions follow `auto_commit`.
+    pub rebuild_system_prompt: bool,
+    /// The balance belongs to the account the credentials name, and is
+    /// shown in the price list's currency.
+    pub refresh_balance: bool,
+    /// The window in effect may have changed (another model or server, a
+    /// pin set or cleared).
+    pub refresh_context_window: bool,
+}
+
+impl ConfigPatch {
+    /// What this patch sets off (see `PatchEffects`): a pure mapping, so the
+    /// worker's dispatch stays a list of effects and each rule is tested.
+    pub fn effects(&self) -> PatchEffects {
+        use ConfigPatch as P;
+        PatchEffects {
+            rebuild_system_prompt: matches!(self, P::AutoCommit(_)),
+            refresh_balance: matches!(
+                self,
+                P::Provider { .. }
+                    | P::PriceCurrency(_)
+                    | P::BaseUrl(_)
+                    | P::ApiKey(_)
+                    | P::ProviderKey { .. }
+                    | P::ClearKey(_)
+                    | P::ProviderAuth { .. }
+                    | P::SignOut(_)
+            ),
+            refresh_context_window: matches!(self, P::Provider { .. } | P::Model(_) | P::BaseUrl(_) | P::ContextWindow(_)),
+        }
+    }
+
+    /// The transcript line the worker shows once `cfg` has the patch
+    /// applied, for the changes the user should see confirmed there.
+    pub fn announcement(&self, cfg: &Config) -> Option<String> {
+        match self {
+            // Cycling the provider row lands on providers with no key; say
+            // so now, not as a setup wizard next launch.
+            ConfigPatch::Provider { provider, .. } if !cfg.has_credentials() => {
+                Some(format!("provider set to {provider} (not set up yet: /provider {provider} to sign in)"))
+            }
+            ConfigPatch::Provider { provider, .. } => Some(format!("provider set to {provider}")),
+            ConfigPatch::Model(m) => Some(format!("model set to {m}")),
+            _ => None,
+        }
+    }
 }
 
 impl Config {
@@ -109,6 +170,13 @@ impl Config {
             ConfigPatch::AutoCommit(b) => self.auto_commit = *b,
             ConfigPatch::ContextWindow(n) => self.set_context_window(*n),
             ConfigPatch::MaxToolCalls(n) => self.max_tool_calls = *n,
+            ConfigPatch::Model(m) => {
+                self.model = m.clone();
+                self.sync_active_custom();
+            }
+            ConfigPatch::Theme(t) => self.theme = t.clone(),
+            ConfigPatch::ShowThinking(b) => self.show_thinking = *b,
+            ConfigPatch::Statusline(s) => self.statusline = s.clone(),
             ConfigPatch::PriceCurrency(c) => {
                 let c = c.trim().to_ascii_uppercase();
                 let c = if c.is_empty() {

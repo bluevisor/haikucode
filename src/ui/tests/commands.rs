@@ -145,7 +145,7 @@ fn yolo_command_toggles_and_records_the_mode() {
     assert_eq!((app.perm(), app.settings.permission.as_str()), (crate::agent::PERM_AUTO, "yolo"));
     app.run_command("auto", &h);
     assert_eq!((app.perm(), app.settings.permission.as_str()), (crate::agent::PERM_ASK, "ask"));
-    app.cycle_perm();
+    app.cycle_perm(&h);
     assert_eq!(app.settings.permission, crate::config::PermMode::Yolo, "Shift+Tab is recorded too");
 }
 
@@ -162,7 +162,7 @@ fn statusline_command_sets_resets_and_rejects_unknown_segments() {
     let mut term = Terminal::new(TestBackend::new(100, 16)).unwrap();
     let screen = draw(&mut app, &mut term);
     let row = screen.lines().find(|l| l.contains("~/proj") && l.contains("v0.")).unwrap_or("");
-    let (c, v, m) = (row.find("~/proj"), row.find(&format!("v{}", env!("CARGO_PKG_VERSION"))), row.find(&app.model_info));
+    let (c, v, m) = (row.find("~/proj"), row.find(&format!("v{}", env!("CARGO_PKG_VERSION"))), row.find(&app.settings.model));
     assert!(c < v && v < m && m.is_some(), "segments drawn in order:\n{screen}");
     assert!(!row.contains("ctx"), "ctx was left out:\n{screen}");
 
@@ -366,7 +366,7 @@ fn a_model_switch_reprices_only_new_spend() {
     );
     app.add_spent(crate::money::Spent { prompt: 1_000_000, ..Default::default() });
     assert!((app.session_cost().unwrap() - 1.0).abs() < 1e-9);
-    app.handle_event(UiEvent::ModelChanged("pricey".into()), &h);
+    app.patch(ConfigPatch::Model("pricey".into()), &h);
     assert!((app.session_cost().unwrap() - 1.0).abs() < 1e-9, "old spend keeps its price");
     app.add_spent(crate::money::Spent { prompt: 1_000_000, ..Default::default() });
     assert!((app.session_cost().unwrap() - 11.0).abs() < 1e-9, "new spend is at the model's price");
@@ -507,7 +507,7 @@ fn model_picker_moves_with_arrows_and_enters_the_highlighted_model() {
     assert!(matches!(app.mode, Mode::Idle), "Enter closes the picker");
     assert!(app.picker.is_none());
     assert!(
-        matches!(cmd_rx.try_recv(), Ok(WorkerCmd::SetModel(m)) if m == "m1"),
+        matches!(cmd_rx.try_recv(), Ok(WorkerCmd::Patch(ConfigPatch::Model(m))) if m == "m1"),
         "Enter selects the highlighted model"
     );
 }
@@ -590,4 +590,32 @@ fn the_context_window_row_pins_unpins_and_refuses() {
     app.commit_setting(9, "lots".into(), &h);
     assert_eq!(app.settings.pinned_context_window(), Some(8192), "kept");
     assert!(rx.try_recv().is_err());
+}
+
+/// The /config rows used to edit the UI's settings copy by hand: the api-key
+/// row skipped `api_keys` and `key_from_env` (the row kept saying "from env"),
+/// the base-url row skipped remembering it on the active custom provider.
+/// They apply the same patch the worker applies now.
+#[test]
+fn config_rows_apply_the_same_patch_as_the_worker() {
+    let mut app = App::new(test_ui_config(), Vec::new());
+    let (h, rx) = test_handles();
+    app.settings.key_from_env = true;
+    app.commit_setting(3, "sk-new".into(), &h);
+    assert_eq!(app.settings.api_keys.get(&app.settings.provider).map(String::as_str), Some("sk-new"));
+    assert!(!app.settings.key_from_env, "a typed key overrides the env key");
+    let cp = crate::config::CustomProvider { name: "box".into(), base_url: "http://a:1/v1".into(), model: "m".into() };
+    app.settings.custom_providers.push(cp);
+    app.switch_provider("box".into(), "http://a:1/v1".into(), "m".into(), &h);
+    app.commit_setting(1, "http://b:2/v1/".into(), &h);
+    assert_eq!(app.settings.custom_provider("box").map(|c| c.base_url.as_str()), Some("http://b:2/v1"));
+    let mut worker = crate::config::Config { key_from_env: true, ..Default::default() };
+    worker.custom_providers.push(crate::config::CustomProvider { name: "box".into(), base_url: "http://a:1/v1".into(), model: "m".into() });
+    for cmd in rx.try_iter() {
+        if let WorkerCmd::Patch(p) = cmd {
+            worker.apply_patch(&p);
+        }
+    }
+    let fields = |c: &crate::config::Config| (c.api_keys.clone(), c.key_from_env, c.provider.clone(), c.base_url.clone(), c.custom_providers.clone());
+    assert_eq!(fields(&worker), fields(&app.settings), "the worker ends up with the same config");
 }

@@ -460,7 +460,7 @@ impl App {
                 }
                 self.wiz_input.clear();
                 if model != self.settings.model {
-                    let _ = h.cmd_tx.send(WorkerCmd::SetModel(model.clone()));
+                    self.patch(ConfigPatch::Model(model.clone()), h);
                 }
                 d.model = model;
                 self.wizard_done(d, h);
@@ -612,16 +612,12 @@ impl App {
     /// Make `provider` active with its address and model, and its saved key.
     pub(super) fn switch_provider(&mut self, provider: String, base_url: String, model: String, h: &Handles) {
         self.balance = None; // the old account's; the worker fetches the new one
-        self.settings.sync_active_custom(); // remember what the old provider was on
-        self.settings.provider = provider.clone();
-        self.settings.base_url = base_url.clone();
-        self.settings.model = model.clone();
-        self.model_info = model.clone();
-        self.settings.resolve_key();
-        let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::Provider { provider, base_url, model }));
+        self.patch(ConfigPatch::Provider { provider, base_url, model }, h);
     }
 
-    /// Apply a settings change here and in the worker (which saves it).
+    /// Apply a settings change here and in the worker (which saves it): the
+    /// one path every settings change takes, so this copy, the worker's and
+    /// the file all apply the same `apply_patch`.
     pub(super) fn patch(&mut self, p: ConfigPatch, h: &Handles) {
         self.settings.apply_patch(&p);
         let _ = h.cmd_tx.send(WorkerCmd::Patch(p));

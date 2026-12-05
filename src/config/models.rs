@@ -92,16 +92,6 @@ impl Config {
             .unwrap_or_else(default_price_currency)
     }
 
-    /// Update only the model field on disk, preserving the rest of the file.
-    /// Goes through the lenient loader — a strict parse here could fall back
-    /// to defaults on any malformed field and wipe the saved key.
-    pub fn persist_model(&self) {
-        let mut disk = Config::load_disk();
-        disk.model = self.model.clone();
-        disk.sync_active_custom();
-        let _ = disk.save();
-    }
-
     /// Every provider to choose from: the presets, then the custom ones, as
     /// (name, base_url, model) with each custom provider's saved model.
     pub fn provider_choices(&self) -> Vec<(String, String, String)> {

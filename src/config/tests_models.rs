@@ -1,6 +1,7 @@
 //! Tests: providers, patches, price lists, per-model settings, context windows.
 
 use super::*;
+use super::patch::PatchEffects;
 
 #[test]
 fn server_addresses_reject_mistakes_before_saving_credentials() {
@@ -444,4 +445,55 @@ fn a_zero_context_window_is_auto_and_detection_ranks_below_a_pin() {
     c.models.insert("deepseek-chat".into(), ModelSettings { context_window: Some(32_000), ..Default::default() });
     assert_eq!(c.effective_context_window_with(Some(64_000)), 32_000, "the model's own entry beats the global pin");
     assert!(c.to_disk_json()["context_window"] == 200_000);
+}
+
+/// What each patch sets off in the worker: one table, tested, instead of a
+/// `matches!` per effect scattered through the dispatch.
+#[test]
+fn patch_effects_follow_what_the_patch_changes() {
+    use ConfigPatch as P;
+    let fx = |p: P| p.effects();
+    let none = PatchEffects::default();
+    assert!(fx(P::AutoCommit(false)).rebuild_system_prompt);
+    let switch = fx(P::Provider { provider: "openai".into(), base_url: "u".into(), model: "m".into() });
+    assert!(switch.refresh_balance && switch.refresh_context_window && !switch.rebuild_system_prompt);
+    let model = fx(P::Model("m".into()));
+    assert!(model.refresh_context_window && !model.refresh_balance);
+    for p in [P::ApiKey("k".into()), P::ClearKey("x".into()), P::PriceCurrency("CNY".into()), P::SignOut("openai".into())] {
+        assert!(fx(p.clone()).refresh_balance, "{p:?}");
+    }
+    let url = fx(P::BaseUrl("u".into()));
+    assert!(url.refresh_balance && url.refresh_context_window);
+    assert!(fx(P::ContextWindow(None)).refresh_context_window);
+    for p in [P::Theme("HaikuOS".into()), P::ShowThinking(true), P::Statusline(vec![]), P::Permission(PermMode::Plan), P::Reasoning(Reasoning::Max)] {
+        assert_eq!(fx(p.clone()), none, "{p:?}");
+    }
+}
+
+#[test]
+fn patch_announcements_name_the_switch() {
+    let mut c = Config::default();
+    let p = ConfigPatch::Provider { provider: "box".into(), base_url: "http://localhost:1/v1".into(), model: "m".into() };
+    c.apply_patch(&p);
+    assert!(p.announcement(&c).unwrap().contains("not set up yet"), "a keyless switch says how to sign in");
+    assert_eq!(ConfigPatch::Model("x".into()).announcement(&c).as_deref(), Some("model set to x"));
+    assert_eq!(ConfigPatch::Theme("HaikuOS".into()).announcement(&c), None);
+}
+
+/// The model, theme, brief view and status row are patches like every
+/// other setting, so the UI copy, the worker's and the file agree.
+#[test]
+fn model_theme_thinking_and_statusline_are_patches() {
+    let mut c = Config::default();
+    c.custom_providers.push(CustomProvider { name: "box".into(), base_url: "http://localhost:1/v1".into(), model: "a".into() });
+    c.apply_patch(&ConfigPatch::Provider { provider: "box".into(), base_url: "http://localhost:1/v1".into(), model: "a".into() });
+    c.apply_patch(&ConfigPatch::Model("b".into()));
+    assert_eq!(c.custom_provider("box").unwrap().model, "b", "the provider remembers its model");
+    c.apply_patch(&ConfigPatch::Theme("Rainbow".into()));
+    c.apply_patch(&ConfigPatch::ShowThinking(true));
+    c.apply_patch(&ConfigPatch::Statusline(vec!["git".into()]));
+    let mut back = Config::default();
+    back.absorb_disk(&c.to_disk_json());
+    assert_eq!((back.model.as_str(), back.theme.as_str(), back.show_thinking), ("b", "Rainbow", true));
+    assert_eq!(back.statusline, ["git"]);
 }

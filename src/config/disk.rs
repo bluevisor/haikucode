@@ -468,28 +468,6 @@ impl Config {
     pub(super) fn drop_built_in_price_copies(&mut self) {
         self.prices.retain(|p, list| built_in_prices(p).as_ref() != Some(list));
     }
-
-    /// Persist only the show-thinking toggle, preserving the rest of the file.
-    pub fn persist_show_thinking(on: bool) {
-        let mut disk = Config::load_disk();
-        disk.show_thinking = on;
-        let _ = disk.save();
-    }
-
-    /// Persist only the status-row segments (empty = default), preserving the
-    /// rest of the file.
-    pub fn persist_statusline(segments: &[String]) {
-        let mut disk = Config::load_disk();
-        disk.statusline = segments.to_vec();
-        let _ = disk.save();
-    }
-
-    /// Persist only the theme name, preserving the rest of the file.
-    pub fn persist_theme(theme: &str) {
-        let mut disk = Config::load_disk();
-        disk.theme = theme.to_string();
-        let _ = disk.save();
-    }
 }
 
 #[cfg(unix)]

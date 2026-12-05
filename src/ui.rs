@@ -208,7 +208,6 @@ pub struct App {
     /// The tool the agent is running (from ToolStart until its result), for
     /// the prompt's activity marker.
     tool_running: Option<String>,
-    model_info: String,
     last_models: Vec<String>,
     /// The current session ("id — label"), for /status.
     session_label: String,
@@ -429,7 +428,6 @@ impl App {
             spin_counter: 0,
             busy_since: None,
             tool_running: None,
-            model_info: cfg.model,
             last_models: Vec::new(),
             session_label: String::new(),
             should_quit: false,

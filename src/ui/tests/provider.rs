@@ -209,9 +209,9 @@ fn clearing_a_saved_key_and_editing_the_active_server_updates_live_settings() {
     assert!(!app.settings.api_keys.contains_key("local"), "the entry goes, not an empty key");
     app.handle_event(UiEvent::ModelList(vec!["old-model".into(), "new-model".into()]), &h);
     pick_row(&mut app, &h, "new-model");
-    app.handle_event(UiEvent::ModelChanged("new-model".into()), &h); // the worker's ack
+    // Applied here at once, the same patch the worker applies.
     assert_eq!(app.settings.model, "new-model");
-    assert_eq!(app.model_info, "new-model");
+    assert_eq!(app.settings.custom_provider("local").map(|c| c.model.as_str()), Some("new-model"));
     let sent = sent_kinds(&rx);
     assert!(sent.contains(&"clearkey local".to_string()), "{sent:?}");
     assert!(sent.contains(&"model new-model".to_string()), "{sent:?}");

@@ -20,7 +20,7 @@ impl App {
             let ctrl_p = matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
                 && key.modifiers.contains(KeyModifiers::CONTROL);
             if shift_tab || ctrl_p {
-                self.cycle_perm();
+                self.cycle_perm(h);
                 return;
             }
         }
@@ -29,7 +29,7 @@ impl App {
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && !matches!(self.mode, Mode::Password { .. } | Mode::Question { .. } | Mode::ProviderInput { .. })
         {
-            self.toggle_thinking();
+            self.toggle_thinking(h);
             return;
         }
         // Ctrl+L: full repaint in every mode (advertised in /help; recovers
@@ -49,7 +49,7 @@ impl App {
             Mode::Select => self.on_key_select(key, h),
             Mode::ProviderInput { step } => self.on_key_provider_input(step, key, h),
             Mode::ThemeSelect { .. } => self.on_key_themeselect(key, h),
-            Mode::StatuslineSelect { .. } => self.on_key_statusline(key),
+            Mode::StatuslineSelect { .. } => self.on_key_statusline(key, h),
             Mode::Busy => self.on_key_busy(key, h),
             Mode::Idle => self.on_key_idle(key, h),
         }
@@ -134,24 +134,20 @@ impl App {
         self.resume_busy();
     }
 
-    pub(super) fn cycle_perm(&mut self) {
+    pub(super) fn cycle_perm(&mut self, h: &Handles) {
         let next = match self.perm() {
             crate::agent::PERM_ASK => crate::agent::PERM_AUTO,
             crate::agent::PERM_AUTO => crate::agent::PERM_PLAN,
             _ => crate::agent::PERM_ASK,
         };
-        self.set_perm(next);
+        self.set_perm(next, h);
     }
 
     /// Switch the permission mode and save it, so the next session starts in
     /// the same mode (like effort and the brief view).
-    pub(super) fn set_perm(&mut self, p: u8) {
+    pub(super) fn set_perm(&mut self, p: u8, h: &Handles) {
         self.perm.store(p, Ordering::Relaxed);
-        // The live mode is the shared flag; the worker's config copy has no
-        // use for it, so the patch is applied here and saved directly.
-        let patch = ConfigPatch::Permission(crate::config::PermMode::from_flag(p));
-        self.settings.apply_patch(&patch);
-        Config::persist_patch(&patch);
+        self.patch(ConfigPatch::Permission(crate::config::PermMode::from_flag(p)), h);
     }
 
     pub(super) fn perm(&self) -> u8 {
@@ -170,7 +166,7 @@ impl App {
             }
             KeyCode::Char('a') | KeyCode::Char('A') => {
                 // The worker flips the shared flag itself; save the mode too.
-                self.set_perm(crate::agent::PERM_AUTO);
+                self.set_perm(crate::agent::PERM_AUTO, h);
                 let _ = h.appr_tx.send(ApprovalResponse::Always);
                 self.set_busy();
             }

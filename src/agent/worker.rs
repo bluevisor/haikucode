@@ -4,7 +4,7 @@ use super::compact::estimate_tokens;
 use super::session::system_prefix_len;
 use super::{repair_orphans, spend, ApprovalResponse, GenerationStats, Handles, Shared, UiEvent, Worker, WorkerCmd, SESSION_START_TAG};
 use crate::api::{self, Message};
-use crate::config::{Config, ConfigPatch};
+use crate::config::Config;
 use crate::hooks::{Hooks, Outcome};
 use crate::mcp::Mcp;
 use crate::policy::Policy;
@@ -209,14 +209,6 @@ pub fn spawn(
                         w.hooks.hooks.len()
                     )));
                 }
-                WorkerCmd::SetModel(m) => {
-                    w.cfg.model = m.clone();
-                    w.cfg.sync_active_custom();
-                    w.cfg.persist_model();
-                    w.refresh_context_window(); // new model may have a different window
-                    let _ = w.ui.send(UiEvent::ModelChanged(m.clone()));
-                    let _ = w.ui.send(UiEvent::Notice(format!("model set to {m}")));
-                }
                 WorkerCmd::Login(name) => {
                     w.cancel.store(false, Ordering::Relaxed);
                     w.login(&name);
@@ -315,45 +307,21 @@ pub fn spawn(
                     }
                 }
                 WorkerCmd::Patch(p) => {
+                    // The UI has applied the same patch to its copy.
                     w.cfg.apply_patch(&p);
                     Config::persist_patch(&p);
-                    // Rebuild the system prompt when auto_commit toggles, so the
-                    // model's git-instructions stay in sync with the live config.
-                    if matches!(&p, ConfigPatch::AutoCommit(_)) && !w.messages.is_empty() {
+                    let fx = p.effects();
+                    if fx.rebuild_system_prompt && !w.messages.is_empty() {
                         w.messages[0] = Message::system(system_prompt(w.cfg.auto_commit));
                     }
-                    // The balance is shown in this currency, and belongs to the
-                    // account the credentials name: re-fetch it.
-                    if matches!(
-                        &p,
-                        ConfigPatch::PriceCurrency(_)
-                            | ConfigPatch::BaseUrl(_)
-                            | ConfigPatch::ApiKey(_)
-                            | ConfigPatch::ProviderKey { .. }
-                            | ConfigPatch::ClearKey(_)
-                            | ConfigPatch::ProviderAuth { .. }
-                            | ConfigPatch::SignOut(_)
-                    ) {
-                        w.refresh_balance();
-                    }
-                    // Another server may serve the same model id with another
-                    // window; a pinned (or unpinned) one changes what's in effect.
-                    if matches!(&p, ConfigPatch::BaseUrl(_) | ConfigPatch::ContextWindow(_)) {
-                        w.refresh_context_window();
-                    }
-                    // Provider presets also switch the model; reflect it.
-                    if let ConfigPatch::Provider { model, provider, .. } = &p {
-                        let _ = w.ui.send(UiEvent::ModelChanged(model.clone()));
-                        // Cycling the provider row lands on providers with no
-                        // key; say so now, not as a setup wizard next launch.
-                        let note = if !w.cfg.has_credentials() {
-                            format!("provider set to {provider} (not set up yet: /provider {provider} to sign in)")
-                        } else {
-                            format!("provider set to {provider}")
-                        };
+                    if let Some(note) = p.announcement(&w.cfg) {
                         let _ = w.ui.send(UiEvent::Notice(note));
+                    }
+                    if fx.refresh_balance {
                         w.refresh_balance();
-                        w.refresh_context_window(); // new provider/model window
+                    }
+                    if fx.refresh_context_window {
+                        w.refresh_context_window();
                     }
                 }
                 WorkerCmd::User { text, images, typed } => {

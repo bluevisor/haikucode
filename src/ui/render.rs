@@ -45,10 +45,9 @@ impl App {
         end
     }
 
-    pub(super) fn toggle_thinking(&mut self) {
+    pub(super) fn toggle_thinking(&mut self, h: &Handles) {
         self.show_thinking = !self.show_thinking;
-        self.settings.show_thinking = self.show_thinking;
-        Config::persist_show_thinking(self.show_thinking);
+        self.patch(ConfigPatch::ShowThinking(self.show_thinking), h);
         let what = if self.show_thinking { "full thinking and tool output" } else { "thinking summaries and live activity (ctrl+t for details)" };
         self.push(Kind::Notice, format!("showing {what}"));
     }
@@ -74,7 +73,7 @@ impl App {
     }
 
     pub fn welcome(&mut self) {
-        let model = self.model_info.clone();
+        let model = self.settings.model.clone();
         self.push(Kind::Notice, format!("Haiku Code ({model}) — theme: {} · type a task, or /help for commands", self.palette.name));
     }
 

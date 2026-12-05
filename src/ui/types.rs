@@ -426,7 +426,6 @@ impl Picker {
 
 /// Everything the UI needs from config, captured before the worker consumes it.
 pub struct UiConfig {
-    pub model: String,
     pub theme: String,
     pub ascii: bool,
     pub ctx_limit: u32,

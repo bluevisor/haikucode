@@ -51,7 +51,6 @@ pub enum UiEvent {
     McpList(Vec<crate::mcp::McpRow>),
     /// After a rewind: the prompt that was undone, to put back in the composer.
     Rewound(String),
-    ModelChanged(String),
     /// One completion's tokens (cached input broken out, for cost).
     Usage(crate::money::Spent),
     /// Tokens spent by a background call (compaction summary, follow-up
@@ -109,7 +108,6 @@ pub enum WorkerCmd {
     Inject(String),
     /// Permission rules or hooks changed on disk: re-read them.
     ReloadSettings,
-    SetModel(String),
     /// Run the OAuth subscription flow and store the token. No UI sends it
     /// since `/login` was hidden; kept for when native adapters exist.
     #[allow(dead_code)]
