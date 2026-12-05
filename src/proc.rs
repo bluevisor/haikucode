@@ -208,6 +208,18 @@ pub fn run_with(
     Ok(Output { end, stdout: out, stderr: err })
 }
 
+/// Start `cmd` without waiting for it, and reap it on a background thread
+/// when it exits, so a launcher (`open`, `xdg-open`) never lingers as a
+/// zombie. No deadline and no kill: what it starts (a browser) may rightly
+/// outlive us.
+pub fn spawn_reaped(cmd: &mut Command) -> std::io::Result<()> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// Read one `\n`-terminated line into `buf` (newline kept), storing at most
 /// `cap` bytes and discarding the rest of an overlong line, so one endless
 /// line can't grow memory without bound. Returns (bytes consumed, whether

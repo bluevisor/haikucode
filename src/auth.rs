@@ -307,9 +307,7 @@ fn wait_for_code(listener: &TcpListener, expect_state: &str, cancel: &std::sync:
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_request_head(&mut stream, Duration::from_secs(5));
                 let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
                 let params = parse_query(target);
                 let (msg, result) = if let Some(err) = params.iter().find(|(k, _)| k == "error") {
@@ -337,6 +335,28 @@ fn wait_for_code(listener: &TcpListener, expect_state: &str, cancel: &std::sync:
     }
 }
 
+/// The request line and headers of one HTTP request on `stream`: read until
+/// the blank line, at most 8 KB, giving up after `timeout`. The accepted socket
+/// needs this care twice over: on macOS it inherits the listener's
+/// O_NONBLOCK, so a read before the browser's bytes land returned nothing and
+/// the callback was lost; and a browser preconnect that never sends a request
+/// used to block the one read forever, past the 5-minute deadline and Esc.
+fn read_request_head(stream: &mut std::net::TcpStream, timeout: Duration) -> String {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut head = Vec::new();
+    let mut buf = [0u8; 2048];
+    while head.len() < 8192 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    head.truncate(8192);
+    String::from_utf8_lossy(&head).into_owned()
+}
+
 fn write_http(stream: &mut std::net::TcpStream, body: &str) -> std::io::Result<()> {
     let html = format!(
         "<!doctype html><html><head><meta charset=utf-8><title>haikucode</title></head>\
@@ -357,16 +377,12 @@ fn write_http(stream: &mut std::net::TcpStream, body: &str) -> std::io::Result<(
 fn open_browser(url: &str) {
     // An override for headless boxes and tests: the command gets the URL as
     // its last argument (e.g. HAIKUCODE_BROWSER="curl -sL -o /dev/null").
+    // Reaped when it exits (`spawn_reaped`), so no zombie per sign-in.
     if let Ok(cmd) = std::env::var("HAIKUCODE_BROWSER") {
         if !cmd.trim().is_empty() {
-            let _ = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("{cmd} \"$1\""))
-                .arg("sh")
-                .arg(url)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("-c").arg(format!("{cmd} \"$1\"")).arg("sh").arg(url);
+            let _ = crate::proc::spawn_reaped(&mut sh);
             return;
         }
     }
@@ -377,11 +393,7 @@ fn open_browser(url: &str) {
     let prog = "explorer";
     #[cfg(not(any(target_os = "macos", target_os = "haiku", target_os = "windows")))]
     let prog = "xdg-open";
-    let _ = std::process::Command::new(prog)
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let _ = crate::proc::spawn_reaped(std::process::Command::new(prog).arg(url));
 }
 
 // ---------------------------------------------------------------------------
@@ -605,6 +617,46 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The redirect's bytes may land after accept (and in pieces): the
+    /// listener is non-blocking, which the accepted socket inherits on
+    /// macOS, and a single early read used to come back empty.
+    #[test]
+    fn request_head_waits_for_late_bytes_and_a_silent_socket_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            c.write_all(b"GET /callback?code=abc&state=s HTTP/1.1\r\nHost: x\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            c.write_all(b"\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let head = read_request_head(&mut stream, Duration::from_secs(5));
+        assert!(head.starts_with("GET /callback?code=abc&state=s "), "{head:?}");
+        assert!(head.ends_with("\r\n\r\n"), "{head:?}");
+        client.join().unwrap();
+
+        // A preconnect that never sends anything gives up instead of hanging.
+        let _idle = std::net::TcpStream::connect(addr).unwrap();
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let t = Instant::now();
+        assert_eq!(read_request_head(&mut stream, Duration::from_millis(200)), "");
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn sha256_known_vectors() {
