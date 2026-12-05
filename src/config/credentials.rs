@@ -52,16 +52,6 @@ impl Config {
         &self.api_key
     }
 
-    /// Does the active model accept OpenAI-style `image_url` content parts,
-    /// as far as the provider's row knows (`ProviderSpec::images`)?
-    pub fn supports_images(&self) -> bool {
-        match spec(&self.provider).images {
-            ImageRule::All => true,
-            ImageRule::Never => false,
-            ImageRule::ModelContains(tag) => self.model.to_ascii_lowercase().contains(tag),
-        }
-    }
-
     /// Resolve the effective API key for the current provider: its saved key,
     /// else its environment variable (so a provider whose key lives only in
     /// the environment works after a switch, as the picker promises).

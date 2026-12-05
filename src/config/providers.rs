@@ -432,6 +432,95 @@ pub(super) fn key_env_vars(provider: &str) -> &'static [&'static str] {
     spec(provider).key_env
 }
 
+/// What one model can do, from its provider's row and its name: the one place
+/// a model name is matched against families, so a request decides from these
+/// fields instead of each adapter re-reading the name. What a model refuses
+/// at run time folds in on top (`api::http`'s learned refusals).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelCaps {
+    /// Best-known context window, when neither the user nor the provider
+    /// says (see `known_context_window`).
+    pub context_window: u32,
+    /// Takes OpenAI-style image parts, as far as the provider's row knows.
+    pub images: bool,
+    /// An OpenAI reasoning model (o-series, GPT-5, codex, gpt-oss): on
+    /// Responses it returns encrypted reasoning, so it is asked for it and a
+    /// summary; any other model rejects that `include` with a 400.
+    pub openai_reasoner: bool,
+    pub effort: EffortDial,
+}
+
+/// What haikucode's reasoning levels become on each vendor's effort dial,
+/// where the model's dial differs from the protocol's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffortDial {
+    /// OpenAI's floor, sent for "off": `none` on gpt-5.1 and later,
+    /// `minimal` on the original gpt-5 models, `low` on the o-series.
+    pub openai_off: &'static str,
+    /// OpenAI's top, sent for xhigh and max (OpenAI has no max): `xhigh` on
+    /// GPT-5.2 and later and the codex-max models, else `high`.
+    pub openai_top: &'static str,
+    /// Claude's xhigh: it arrived with Opus 4.7, so the 4.6 models and Opus
+    /// 4.5 get `high`.
+    pub claude_xhigh: &'static str,
+    /// Claude's max: Opus 4.5 tops out at `high`.
+    pub claude_max: &'static str,
+}
+
+impl EffortDial {
+    /// The OpenAI (Responses or chat) `effort` for a level.
+    pub fn openai(&self, level: &str) -> &'static str {
+        match level {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" | "max" => self.openai_top,
+            _ => self.openai_off,
+        }
+    }
+
+    /// The Messages `output_config.effort` for a level.
+    pub fn claude<'a>(&self, level: &'a str) -> &'a str {
+        match level {
+            "xhigh" => self.claude_xhigh,
+            "max" => self.claude_max,
+            l => l,
+        }
+    }
+}
+
+/// `ModelCaps` for `model` at `provider`.
+pub fn model_caps(provider: &str, model: &str) -> ModelCaps {
+    let lower = model.to_ascii_lowercase();
+    // Gateways prefix the vendor ("openai/o3"); the family is the last part.
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    let images = match spec(provider).images {
+        ImageRule::All => true,
+        ImageRule::Never => false,
+        ImageRule::ModelContains(tag) => lower.contains(tag),
+    };
+    let gpt5_minor = bare.strip_prefix("gpt-5.").and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok());
+    let openai_xhigh = gpt5_minor.is_some_and(|n| n >= 2) || bare.contains("codex-max");
+    let opus_4_5 = lower.contains("opus-4-5");
+    ModelCaps {
+        context_window: known_context_window(model),
+        images,
+        openai_reasoner: ["o1", "o3", "o4", "gpt-5", "codex"].iter().any(|p| bare.starts_with(p)) || bare.contains("gpt-oss"),
+        effort: EffortDial {
+            openai_off: if bare.starts_with('o') {
+                "low"
+            } else if bare.starts_with("gpt-5") && !bare.starts_with("gpt-5.") {
+                "minimal"
+            } else {
+                "none"
+            },
+            openai_top: if openai_xhigh { "xhigh" } else { "high" },
+            claude_xhigh: if lower.contains("4-6") || opus_4_5 { "high" } else { "xhigh" },
+            claude_max: if opus_4_5 { "high" } else { "max" },
+        },
+    }
+}
+
 /// Best-known context window (in tokens) for a model id, used when the
 /// provider's `/models` endpoint doesn't advertise one (DeepSeek's now does,
 /// as `context_window: 1048576`; older deployments and most OpenAI-compatible

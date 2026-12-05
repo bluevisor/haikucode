@@ -2,6 +2,7 @@
 
 use super::*;
 use super::patch::PatchEffects;
+use super::providers::known_context_window;
 
 #[test]
 fn server_addresses_reject_mistakes_before_saving_credentials() {
@@ -233,12 +234,62 @@ fn a_custom_provider_without_a_list_keeps_its_cost_hidden() {
 fn deepseek_flash_takes_images_but_pro_does_not() {
     let mut c = Config::default();
     assert_eq!(c.model, "deepseek-flash");
-    assert!(c.supports_images());
+    assert!(c.caps().images);
     c.model = "deepseek-v4-pro".into();
-    assert!(!c.supports_images());
+    assert!(!c.caps().images);
     c.provider = "zai".into();
     c.model = "glm-5.2".into();
-    assert!(!c.supports_images());
+    assert!(!c.caps().images);
+    // The rule belongs to the provider: a "flash" model elsewhere doesn't
+    // need the tag, and a gateway's DeepSeek Pro isn't presumed text-only.
+    assert!(model_caps("google", "gemini-2.5-flash").images);
+    assert!(model_caps("openrouter", "deepseek/deepseek-v4-pro").images);
+}
+
+/// Model families, one table: what each name implies for the effort dials
+/// and encrypted reasoning, gateway prefixes and case included.
+#[test]
+fn model_caps_per_family() {
+    let caps = |m: &str| model_caps("openai", m);
+    // OpenAI reasoners and their floors.
+    for (m, reasoner, off, top) in [
+        ("o3", true, "low", "high"),
+        ("o4-mini", true, "low", "high"),
+        ("gpt-5", true, "minimal", "high"),
+        ("gpt-5-mini", true, "minimal", "high"),
+        ("gpt-5.1", true, "none", "high"),
+        ("gpt-5.2", true, "none", "xhigh"),
+        ("gpt-5.10-codex", true, "none", "xhigh"),
+        ("gpt-5.1-codex-max", true, "none", "xhigh"),
+        ("codex-mini-latest", true, "none", "high"),
+        ("gpt-oss-120b", true, "none", "high"),
+        ("gpt-4o-mini", false, "none", "high"),
+        // A gateway prefix or capitals don't change the family.
+        ("openai/o3", true, "low", "high"),
+        ("openai/gpt-5.2", true, "none", "xhigh"),
+        ("openai/gpt-5", true, "minimal", "high"),
+        ("GPT-5", true, "minimal", "high"),
+    ] {
+        let c = caps(m);
+        assert_eq!(c.openai_reasoner, reasoner, "{m}");
+        assert_eq!((c.effort.openai("off"), c.effort.openai("max"), c.effort.openai("xhigh")), (off, top, top), "{m}");
+        assert_eq!(c.effort.openai("medium"), "medium", "{m}");
+    }
+    // Claude: xhigh from Opus 4.7 on; Opus 4.5 tops out at high.
+    for (m, xhigh, max) in [
+        ("claude-opus-5-5", "xhigh", "max"),
+        ("anthropic/claude-sonnet-5.5", "xhigh", "max"),
+        ("claude-sonnet-4-6", "high", "max"),
+        ("claude-opus-4-6", "high", "max"),
+        ("claude-opus-4-5", "high", "high"),
+    ] {
+        let e = model_caps("anthropic", m).effort;
+        assert_eq!((e.claude("xhigh"), e.claude("max"), e.claude("low")), (xhigh, max, "low"), "{m}");
+    }
+    // The context window rides along from the table.
+    assert_eq!(model_caps("deepseek", "deepseek-flash").context_window, 1_000_000);
+    assert_eq!(model_caps("zai", "glm-4-flash").context_window, 128_000);
+    assert_eq!(model_caps("anthropic", "claude-haiku-4-5").context_window, 200_000);
 }
 
 #[test]

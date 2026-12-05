@@ -20,6 +20,11 @@ impl Config {
             .or(spec(&self.provider).temperature)
     }
 
+    /// What the active model can do (see `model_caps`).
+    pub fn caps(&self) -> ModelCaps {
+        model_caps(&self.provider, &self.model)
+    }
+
     /// The protocol to speak: the `api` setting, else the provider's own
     /// (`ProviderSpec::api`: Messages for anthropic, Responses for openai,
     /// chat/completions for everyone else).
@@ -163,7 +168,7 @@ impl Config {
     pub fn effective_context_window_with(&self, detected: Option<u32>) -> u32 {
         self.pinned_context_window()
             .or(detected.filter(|n| *n > 0))
-            .unwrap_or_else(|| known_context_window(&self.model))
+            .unwrap_or_else(|| self.caps().context_window)
     }
 
     /// `effective_context_window_with` before any provider detection.

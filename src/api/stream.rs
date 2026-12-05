@@ -2,7 +2,7 @@
 //! sampling-loop detection.
 
 use super::payload::{cache_key, chat_native, messages_payload, reasoning_fields};
-use super::{post_json, takes_images, AccumCall, Message, Streamed, Usage};
+use super::{post_json, AccumCall, Message, Streamed, Usage};
 use crate::config::{ApiKind, Config};
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
@@ -193,9 +193,11 @@ fn sse_lines(
     Ok(())
 }
 
-/// One streaming completion over the configured protocol. Calls
-/// `on_content`/`on_reasoning` as deltas arrive. `tools` None omits the tool
-/// schema (internal calls like context compaction).
+/// One streaming completion over the configured protocol, of `messages` as
+/// `http::prepare` shaped them for the model (images already dropped for one
+/// that can't see them). Calls `on_content`/`on_reasoning` as deltas arrive.
+/// `tools` None omits the tool schema (internal calls like context
+/// compaction).
 pub(super) fn chat_stream(
     http: &ureq::Agent,
     cfg: &Config,
@@ -205,13 +207,6 @@ pub(super) fn chat_stream(
     on_content: impl FnMut(&str),
     on_reasoning: impl FnMut(&str),
 ) -> Result<Streamed> {
-    let stripped: Vec<Message>;
-    let messages = if !takes_images(cfg) && messages.iter().any(|m| !m.images.is_empty()) {
-        stripped = messages.iter().cloned().map(|mut m| { m.images.clear(); m }).collect();
-        &stripped[..]
-    } else {
-        messages
-    };
     match cfg.api_kind() {
         ApiKind::Chat => chat_completions(http, cfg, messages, tools, cancel, on_content, on_reasoning),
         ApiKind::Messages => crate::native::anthropic_stream(http, cfg, messages, tools, cancel, on_content, on_reasoning),
@@ -247,7 +242,7 @@ fn chat_completions(
 fn chat_body(cfg: &Config, messages: &[Message], tools: Option<&serde_json::Value>) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": cfg.model,
-        "messages": messages_payload(messages, cfg.supports_images(), &cfg.model),
+        "messages": messages_payload(messages, &cfg.model),
         "stream": true,
         "stream_options": {"include_usage": true},
     });

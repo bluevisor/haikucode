@@ -25,8 +25,9 @@ pub use credentials::TokenStep;
 pub use patch::ConfigPatch;
 pub use paths::{adopt_picoder, atomic_write, config_dir, config_dir_label, config_path, history_path, memory_path, sessions_dir, setting, settings_layers, with_lock};
 pub use providers::{
-    auth_methods, built_in_prices, coding_plan_label, coding_plan_url, is_builtin_provider, key_url, known_context_window, no_sub_reason,
-    normalize_provider_url, spec, valid_custom_name, AuthMethod, ImageRule, ReasoningDialect, CHATGPT_CODEX_URL, PROVIDERS, SPECS,
+    auth_methods, built_in_prices, coding_plan_label, coding_plan_url, is_builtin_provider, key_url, no_sub_reason,
+    model_caps, normalize_provider_url, spec, valid_custom_name, AuthMethod, ModelCaps, ReasoningDialect,
+    CHATGPT_CODEX_URL, PROVIDERS, SPECS,
 };
 use providers::key_env_vars;
 pub use setup::{key_tail, method_short, run_setup};
