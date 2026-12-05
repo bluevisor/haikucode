@@ -65,11 +65,10 @@ fn test_ui_config() -> UiConfig {
     use std::sync::Arc;
 
     UiConfig {
-        theme: "Rainbow".into(),
         ascii: false,
-        ctx_limit: 128_000,
         perm: Arc::new(AtomicU8::new(0)),
-        settings: crate::config::Config::default(),
+        // An unknown model: the table's conservative 128k window.
+        settings: crate::config::Config { model: "m0".into(), theme: "Rainbow".into(), ..Default::default() },
     }
 }
 

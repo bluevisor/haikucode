@@ -157,7 +157,7 @@ fn statusline_command_sets_resets_and_rejects_unknown_segments() {
     let (h, _rx) = test_handles();
     app.cwd_label = "~/proj".into();
     app.run_command("statusline cwd version model", &h);
-    assert_eq!(app.statusline, ["cwd", "version", "model"]);
+    assert_eq!(app.statusline(), ["cwd", "version", "model"]);
     assert_eq!(app.settings.statusline, ["cwd", "version", "model"]);
     let mut term = Terminal::new(TestBackend::new(100, 16)).unwrap();
     let screen = draw(&mut app, &mut term);
@@ -167,10 +167,10 @@ fn statusline_command_sets_resets_and_rejects_unknown_segments() {
     assert!(!row.contains("ctx"), "ctx was left out:\n{screen}");
 
     app.run_command("statusline model gti", &h);
-    assert_eq!(app.statusline, ["cwd", "version", "model"], "a typo changes nothing");
+    assert_eq!(app.statusline(), ["cwd", "version", "model"], "a typo changes nothing");
 
     app.run_command("statusline reset", &h);
-    assert_eq!(app.statusline, crate::ui::statusline::DEFAULT);
+    assert_eq!(app.statusline(), crate::ui::statusline::DEFAULT);
     assert!(app.settings.statusline.is_empty(), "the default isn't written out");
 }
 
@@ -182,7 +182,7 @@ fn the_statusline_picker_toggles_reorders_previews_and_cancels() {
     assert!(matches!(app.mode, Mode::StatuslineSelect { .. }));
     // Row 0 is model: hide it, and the row previews without it.
     app.on_key(key(KeyCode::Char(' ')), &h);
-    assert!(!app.statusline.contains(&"model".to_string()));
+    assert!(!app.statusline().contains(&"model".to_string()));
     // Move to ctx (row 4) and lift it to the top.
     for _ in 0..4 {
         app.on_key(key(KeyCode::Down), &h);
@@ -190,9 +190,9 @@ fn the_statusline_picker_toggles_reorders_previews_and_cancels() {
     for _ in 0..4 {
         app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), &h);
     }
-    assert_eq!(app.statusline[0], "ctx");
+    assert_eq!(app.statusline()[0], "ctx");
     app.do_esc(&h);
-    assert_eq!(app.statusline, crate::ui::statusline::DEFAULT, "Esc puts it back");
+    assert_eq!(app.statusline(), crate::ui::statusline::DEFAULT, "Esc puts it back");
     assert!(matches!(app.mode, Mode::Idle));
 
     // Again, and keep it this time.
@@ -203,8 +203,8 @@ fn the_statusline_picker_toggles_reorders_previews_and_cancels() {
     app.on_key(key(KeyCode::Char(' ')), &h); // row 7 is cwd (hidden by default)
     app.on_key(key(KeyCode::Enter), &h);
     assert!(matches!(app.mode, Mode::Idle));
-    assert_eq!(app.statusline.last().map(String::as_str), Some("cwd"));
-    assert_eq!(app.settings.statusline, app.statusline);
+    assert_eq!(app.statusline().last().map(String::as_str), Some("cwd"));
+    assert_eq!(app.settings.statusline, app.statusline());
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn the_last_shown_statusline_item_cannot_be_hidden() {
     app.run_command("statusline git", &h);
     app.run_command("statusline", &h);
     app.on_key(key(KeyCode::Char(' ')), &h);
-    assert_eq!(app.statusline, ["git"]);
+    assert_eq!(app.statusline(), ["git"]);
 }
 
 /// A balance in another currency is shown as-is (tagged on the status

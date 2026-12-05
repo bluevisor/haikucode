@@ -234,8 +234,6 @@ pub(super) fn run_tui(
     let status = status_lines(&cfg, console);
     let history = load_history();
     // Capture UI-relevant config before the worker takes ownership of `cfg`.
-    let ui_cfg_theme = cfg.theme.clone();
-    let ctx_limit = cfg.effective_context_window();
     let settings = cfg.clone();
     let perm_start = start_perm(&cfg, auto);
 
@@ -254,9 +252,7 @@ pub(super) fn run_tui(
     install_panic_hook(console);
     let mut app = ui::App::new(
         ui::UiConfig {
-            theme: ui_cfg_theme,
             ascii: console,
-            ctx_limit,
             perm: h.shared.perm.clone(),
             settings,
         },

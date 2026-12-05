@@ -122,7 +122,7 @@ impl App {
             8 => {
                 let i = THEMES
                     .iter()
-                    .position(|t| *t == self.palette.name)
+                    .position(|t| *t == self.settings.theme)
                     .map(|i| cycle(i, THEMES.len()))
                     .unwrap_or(0);
                 self.set_palette(palette_by_name(THEMES[i]));
@@ -360,13 +360,18 @@ impl App {
         }
     }
 
+    /// The status row's segments: the picker's live preview while it's
+    /// open, else the saved row (the default when none is saved).
+    pub(super) fn statusline(&self) -> Vec<String> {
+        match &self.mode {
+            Mode::StatuslineSelect { items, .. } => items.iter().filter(|(_, on)| *on).map(|(s, _)| s.clone()).collect(),
+            _ => statusline::effective(&self.settings.statusline),
+        }
+    }
+
     /// `/statusline` with no argument: the picker, starting from what's shown.
     pub(super) fn open_statusline_picker(&mut self) {
-        self.mode = Mode::StatuslineSelect {
-            cursor: 0,
-            items: statusline::picker_items(&self.statusline),
-            prev: self.statusline.clone(),
-        };
+        self.mode = Mode::StatuslineSelect { cursor: 0, items: statusline::picker_items(&self.statusline()) };
     }
 
     /// Save `segments` (the default row when they equal it) and show them.
@@ -374,15 +379,13 @@ impl App {
         let default = segments.iter().map(String::as_str).eq(statusline::DEFAULT.iter().copied());
         let saved = if default { Vec::new() } else { segments.clone() };
         self.patch(ConfigPatch::Statusline(saved), h);
-        self.statusline = segments;
         self.clock_min = -1;
-        self.push(Kind::Notice, format!("status bar: {}", self.statusline.join(" ")));
+        self.push(Kind::Notice, format!("status bar: {}", self.statusline().join(" ")));
     }
 
+    /// Esc in the picker: the preview goes, the saved row stays.
     pub(super) fn cancel_statusline(&mut self) {
-        if let Mode::StatuslineSelect { prev, .. } = std::mem::replace(&mut self.mode, Mode::Idle) {
-            self.statusline = prev;
-        }
+        self.mode = Mode::Idle;
     }
 
     /// Up/down move, Space toggles, Shift or Alt+Up/Down (or [ ]) move the
@@ -425,15 +428,10 @@ impl App {
                 let chosen: Vec<String> = items.iter().filter(|(_, on)| *on).map(|(s, _)| s.clone()).collect();
                 self.mode = Mode::Idle;
                 self.set_statusline(chosen, h);
-                return;
             }
-            KeyCode::Esc => {
-                self.cancel_statusline();
-                return;
-            }
-            _ => return,
+            KeyCode::Esc => self.cancel_statusline(),
+            _ => {}
         }
-        self.statusline = items.iter().filter(|(_, on)| *on).map(|(s, _)| s.clone()).collect();
     }
 
     /// Display value for one `/config` row.
@@ -475,7 +473,7 @@ impl App {
             5 => s.reasoning.to_string(),
             6 => perm_name(self.perm()).to_string(),
             7 => if s.auto_commit { "on".into() } else { "off".into() },
-            8 => self.palette.name.to_string(),
+            8 => s.theme.clone(),
             9 => self.ctx_limit.to_string(), // the window in effect (pinned, detected or table)
             10 => setting_max_tool_calls(s.max_tool_calls.map_or(0, |n| n.get())),
             11 => {

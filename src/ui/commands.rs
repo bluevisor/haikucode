@@ -289,9 +289,9 @@ impl App {
                 } else {
                     let current = THEMES
                         .iter()
-                        .position(|&n| n == self.palette.name)
+                        .position(|&n| n == self.settings.theme)
                         .unwrap_or(0);
-                    self.preview_theme(current, self.palette.name.to_string());
+                    self.preview_theme(current, self.settings.theme.clone());
                 }
             }
             "statusline" => match _arg.map(str::trim).filter(|a| !a.is_empty()) {
@@ -332,8 +332,8 @@ impl App {
             },
             "thinking" => match _arg.map(str::to_ascii_lowercase).as_deref() {
                 None => self.toggle_thinking(h),
-                Some("full" | "on") if !self.show_thinking => self.toggle_thinking(h),
-                Some("brief" | "off") if self.show_thinking => self.toggle_thinking(h),
+                Some("full" | "on") if !self.settings.show_thinking => self.toggle_thinking(h),
+                Some("brief" | "off") if self.settings.show_thinking => self.toggle_thinking(h),
                 Some("full" | "on" | "brief" | "off") => {}
                 Some(other) => {
                     self.push(Kind::ErrorK, format!("unknown option '{other}'"));

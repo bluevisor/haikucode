@@ -242,9 +242,9 @@ pub enum Mode {
     /// highlighted theme index; `prev` is the theme to restore if cancelled.
     ThemeSelect { cursor: usize, prev: String },
     /// The `/statusline` picker: every segment with whether it's shown, in
-    /// display order. The status row previews it live; `prev` is restored on
-    /// Esc.
-    StatuslineSelect { cursor: usize, items: Vec<(String, bool)>, prev: Vec<String> },
+    /// display order. The status row previews it live; Esc leaves the saved
+    /// row as it was.
+    StatuslineSelect { cursor: usize, items: Vec<(String, bool)> },
     /// Masked sudo password entry, requested by the askpass helper. `prompt` is
     /// the text sudo asked with (e.g. "[sudo] password for user:").
     Password { prompt: String },
@@ -424,13 +424,13 @@ impl Picker {
     }
 }
 
-/// Everything the UI needs from config, captured before the worker consumes it.
+/// What the UI starts from that isn't a setting: the terminal's glyph mode
+/// and the shared permission flag. Everything else (model, theme, window,
+/// brief view, status row) is read from `settings`.
 pub struct UiConfig {
-    pub theme: String,
     pub ascii: bool,
-    pub ctx_limit: u32,
     pub perm: std::sync::Arc<std::sync::atomic::AtomicU8>,
-    /// Snapshot for the `/config` panel; kept in sync as patches are sent.
+    /// The UI's copy of the config; every change goes through `App::patch`.
     pub settings: crate::config::Config,
 }
 

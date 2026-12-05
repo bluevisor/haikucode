@@ -396,7 +396,8 @@ impl App {
         let sep = Span::styled(if self.ascii { "  |  " } else { "  │  " }, Style::default().fg(self.palette.chrome));
         let mut spans: Vec<Span> = Vec::new();
         let mut prev: Option<&str> = None;
-        for id in &self.statusline {
+        let segments = self.statusline();
+        for id in &segments {
             let seg = self.status_segment(id, gray);
             if seg.is_empty() {
                 continue;
@@ -477,7 +478,7 @@ impl App {
     /// True when the `time` segment is shown and the minute has turned since
     /// it was last drawn: the idle loop only redraws on events otherwise.
     pub fn clock_due(&mut self) -> bool {
-        if !self.statusline.iter().any(|s| s == "time")
+        if !self.statusline().iter().any(|s| s == "time")
             || self.clock_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
         {
             return false;
