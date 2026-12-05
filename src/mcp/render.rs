@@ -42,6 +42,43 @@ fn sanitize_name(s: &str) -> String {
     out
 }
 
+/// Make `names` unique, keeping the first of each and giving later repeats
+/// `_2`, `_3`, … (the base shortened so the name still fits 64 chars).
+/// Sanitizing and clamping can map two tools onto one name — `do.it` and
+/// `do_it`, or two long names sharing 64 chars — and a tool list that repeats
+/// a name is rejected by every provider, which failed every request.
+pub(super) fn dedupe_names<'a>(names: impl IntoIterator<Item = &'a mut String>) {
+    let mut used = std::collections::HashSet::new();
+    for name in names {
+        if used.insert(name.clone()) {
+            continue;
+        }
+        for n in 2.. {
+            let suffix = format!("_{n}");
+            let base: String = name.chars().take(64 - suffix.len()).collect();
+            let candidate = format!("{base}{suffix}");
+            if used.insert(candidate.clone()) {
+                *name = candidate;
+                break;
+            }
+        }
+    }
+}
+
+/// Longest tool description sent to the model. A server's description is
+/// prompt text paid for on every request; a runaway one (a whole README)
+/// shouldn't cost thousands of tokens per turn or trip a provider's limit.
+const MAX_DESCRIPTION: usize = 2048;
+
+fn clamp_description(d: &str) -> String {
+    if d.chars().count() <= MAX_DESCRIPTION {
+        return d.to_string();
+    }
+    let mut out: String = d.chars().take(MAX_DESCRIPTION - 1).collect();
+    out.push('…');
+    out
+}
+
 pub(super) fn parse_tools(server: &str, items: &[Value]) -> Vec<McpTool> {
     items
         .iter()
@@ -51,7 +88,7 @@ pub(super) fn parse_tools(server: &str, items: &[Value]) -> Vec<McpTool> {
                 full_name: sanitize_name(&format!("mcp__{server}__{tool}")),
                 server: server.to_string(),
                 tool: tool.to_string(),
-                description: t.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+                description: clamp_description(t.get("description").and_then(Value::as_str).unwrap_or("")),
                 schema: t.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
             })
         })
@@ -211,6 +248,28 @@ mod tests {
         assert_eq!(sanitize_name("mcp__my.server__do/it"), "mcp__my_server__do_it");
         let long = sanitize_name(&format!("mcp__s__{}", "x".repeat(100)));
         assert_eq!(long.len(), 64);
+    }
+
+    #[test]
+    fn colliding_names_get_numbered_and_long_descriptions_are_clamped() {
+        let long = "y".repeat(80);
+        let items = serde_json::json!([
+            {"name": "do.it"}, {"name": "do_it"}, {"name": "do/it"}, {"name": "do_it_2"},
+            {"name": format!("{long}a")}, {"name": format!("{long}b")},
+            {"name": "big", "description": "d".repeat(5000)}
+        ]);
+        let mut tools = parse_tools("s", items.as_array().unwrap());
+        dedupe_names(tools.iter_mut().map(|t| &mut t.full_name));
+        let names: Vec<&str> = tools.iter().map(|t| t.full_name.as_str()).collect();
+        assert_eq!(&names[..4], ["mcp__s__do_it", "mcp__s__do_it_2", "mcp__s__do_it_3", "mcp__s__do_it_2_2"]);
+        assert_eq!(names[4].len(), 64);
+        assert!(names[5].ends_with("_2") && names[5].len() == 64, "{}", names[5]);
+        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), names.len());
+        // Dispatch still uses each server's real name.
+        assert_eq!((tools[1].tool.as_str(), tools[2].tool.as_str()), ("do_it", "do/it"));
+        assert_eq!(tools[6].description.chars().count(), MAX_DESCRIPTION);
+        assert!(tools[6].description.ends_with('…'));
     }
 
     #[test]

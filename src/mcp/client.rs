@@ -3,7 +3,7 @@
 use super::config::{approval, expanded, read_store, record_approval, write_store, Origin};
 use super::oauth::{discover, register_client, Token};
 use super::render::{
-    bind_prompt_args, parse_prompts, parse_tools, render_prompt, render_resource,
+    bind_prompt_args, dedupe_names, parse_prompts, parse_tools, render_prompt, render_resource,
     render_tool_result, resource_tools,
 };
 use super::transport::{http_post, Server};
@@ -172,6 +172,12 @@ impl Mcp {
 
     /// Refresh the flattened tool list and statuses after any change.
     fn rebuild(&mut self) {
+        // Names must be unique across every running server (see
+        // `dedupe_names`). Renaming in the slots keeps /mcp's list in step
+        // with what the model sees, and is stable: names already unique stay.
+        let live = |s: &&mut Slot| s.state == State::Running;
+        dedupe_names(self.slots.iter_mut().filter(live).flat_map(|s| s.tools.iter_mut().map(|t| &mut t.full_name)));
+        dedupe_names(self.slots.iter_mut().filter(live).flat_map(|s| s.prompts.iter_mut().map(|p| &mut p.command)));
         let running = || self.slots.iter().filter(|s| s.state == State::Running);
         let mut tools: Vec<McpTool> = running().flat_map(|s| s.tools.iter().cloned()).collect();
         if running().any(|s| s.resources) {
