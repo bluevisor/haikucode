@@ -314,43 +314,158 @@ pub fn write_file(path: &str, content: &str) -> String {
             }
         }
     }
-    // O_NOFOLLOW: refuse to write through symlinks atomically.
+    match write_whole(&p, path, content.as_bytes(), "write to") {
+        Ok(()) => format!("OK wrote {} ({} bytes)", p.display(), content.len()),
+        Err(e) => e,
+    }
+}
+
+/// How a write replaces the file at a path.
+#[derive(Debug, PartialEq)]
+enum WritePlan {
+    /// A new or ordinary file: write a sibling temp file, fsync, rename it
+    /// over, so a full disk or a power cut leaves the old file or the new
+    /// one — never the empty or half-written file an in-place write can.
+    Replace,
+    /// Rewrite in place: a hard-linked file (a rename would split the links),
+    /// and on Haiku every file (its BFS attributes — type, icon — live on the
+    /// inode and a rename would drop them).
+    InPlace,
+}
+
+/// The write plan for the file `looked` describes (its `symlink_metadata`).
+/// Symlinks are refused (writes never go through one), and so are FIFOs and
+/// devices — a FIFO open would block, and replacing one is never the intent.
+fn plan_write(looked: &std::io::Result<std::fs::Metadata>, shown: &str, verb: &str) -> Result<WritePlan, String> {
+    match looked {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(WritePlan::Replace),
+        Err(e) => Err(format!("ERROR: {e}")),
+        Ok(m) if m.file_type().is_symlink() => Err(symlink_denied(shown, verb)),
+        Ok(m) if !m.is_file() => Err(not_regular(shown, &m.file_type())),
+        Ok(_) if cfg!(target_os = "haiku") => Ok(WritePlan::InPlace),
+        #[cfg(unix)]
+        Ok(m) if std::os::unix::fs::MetadataExt::nlink(m) > 1 => Ok(WritePlan::InPlace),
+        Ok(_) => Ok(WritePlan::Replace),
+    }
+}
+
+/// Write `bytes` as the whole content of `p`, by `plan_write`'s plan. When
+/// the directory won't take a temp file (a writable file in a read-only
+/// folder), fall back to writing in place, which worked there before.
+fn write_whole(p: &Path, shown: &str, bytes: &[u8], verb: &str) -> Result<(), String> {
+    let looked = std::fs::symlink_metadata(p);
+    let plan = plan_write(&looked, shown, verb)?;
+    if plan == WritePlan::Replace {
+        match replace_via_temp(p, bytes, looked.as_ref().ok()) {
+            Ok(()) => return Ok(()),
+            Err(TempFailed::Create) => {}
+            Err(TempFailed::Write(e)) => return Err(format!("ERROR: {e}")),
+        }
+    }
+    write_in_place(p, bytes).map_err(|e| {
+        let link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        if link {
+            symlink_denied(shown, verb)
+        } else {
+            format!("ERROR: {e}")
+        }
+    })
+}
+
+enum TempFailed {
+    /// No temp file could be made; nothing was touched.
+    Create,
+    /// Writing or renaming failed; the temp is gone and the target untouched.
+    Write(std::io::Error),
+}
+
+fn replace_via_temp(p: &Path, bytes: &[u8], old: Option<&std::fs::Metadata>) -> Result<(), TempFailed> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let not_a_file = || TempFailed::Write(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"));
+    let name = p.file_name().ok_or_else(not_a_file)?.to_string_lossy();
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // create_new (O_EXCL) never follows or reuses whatever sits at the temp
+    // name; a clash just tries the next name.
+    let mut made = None;
+    for _ in 0..16 {
+        let tmp = dir.join(format!(".{name}.haikucode-{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => {
+                made = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(TempFailed::Create),
+        }
+    }
+    let (tmp, mut f) = made.ok_or(TempFailed::Create)?;
+    let result = (|| {
+        if let Some(old) = old {
+            keep_metadata(p, &f, old);
+        }
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, p)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(TempFailed::Write(e));
+    }
+    // Make the rename itself durable; best effort (not every system can
+    // open or fsync a directory).
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Carry the old file's mode (a 0600 file must not come back 0644), owner
+/// and, on macOS, extended attributes and ACL over to its replacement. Best
+/// effort: the content matters more than any of these.
+fn keep_metadata(p: &Path, new: &File, old: &std::fs::Metadata) {
+    let _ = new.set_permissions(old.permissions());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = std::os::unix::fs::fchown(new, Some(old.uid()), Some(old.gid()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let src = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p);
+        if let Ok(src) = src {
+            // SAFETY: two open descriptors and a null state, as fcopyfile allows.
+            unsafe {
+                libc::fcopyfile(src.as_raw_fd(), new.as_raw_fd(), std::ptr::null_mut(), libc::COPYFILE_XATTR | libc::COPYFILE_ACL);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = p;
+}
+
+/// Truncate and rewrite `p` where it is: never through a symlink (refused
+/// atomically) and never blocking on a FIFO swapped in since the check.
+fn write_in_place(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new()
-            .write(true).create(true).truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&p)
-        {
-            Ok(mut f) => {
-                use std::io::Write;
-                if let Err(e) = f.write_all(content.as_bytes()) {
-                    return format!("ERROR: {e}");
-                }
-            }
-            Err(e) => {
-                // Distinguish symlink denial from other errors.
-                if let Ok(meta) = std::fs::symlink_metadata(&p) {
-                    if meta.file_type().is_symlink() {
-                        return format!("DENIED: {path} is a symlink; write to the real path instead.");
-                    }
-                }
-                return format!("ERROR: {e}");
-            }
-        }
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
-    #[cfg(not(unix))]
-    {
-        if let Some(err) = deny_symlink(&p, path, "write to") {
-            return err;
-        }
-        match std::fs::write(&p, content) {
-            Err(e) => return format!("ERROR: {e}"),
-            _ => {}
-        }
+    let mut f = opts.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    format!("OK wrote {} ({} bytes)", p.display(), content.len())
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 pub enum EditPreview {
@@ -604,31 +719,11 @@ pub fn edit_preview(path: &str, old_text: &str, new_text: &str) -> EditPreview {
 
 pub fn apply_write(path: &str, content: &str) -> String {
     let p = expand(path);
-    // O_NOFOLLOW: the preview refused symlinks, the write must too (a link
-    // could be swapped in between, and multi_edit has no other guard).
-    #[cfg(unix)]
-    let res = {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&p)
-            .and_then(|mut f| f.write_all(content.as_bytes()))
-    };
-    #[cfg(not(unix))]
-    let res = match deny_symlink(&p, path, "edit") {
-        Some(err) => return err,
-        None => std::fs::write(&p, content),
-    };
-    match res {
+    // The preview refused symlinks; the write checks again (a link could be
+    // swapped in between, and multi_edit has no other guard).
+    match write_whole(&p, path, content.as_bytes(), "edit") {
         Ok(()) => format!("OK edited {}", p.display()),
-        Err(e) if std::fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) => {
-            format!("DENIED: {path} is a symlink; edit the real path instead. ({e})")
-        }
-        Err(e) => format!("ERROR: {e}"),
+        Err(e) => e,
     }
 }
 
@@ -877,6 +972,92 @@ pub(crate) mod tests {
         assert!(existed && diff.starts_with("(old content not shown:") && diff.contains("too large"), "{diff}");
         let (diff, existed) = write_preview(&dir.join("fresh.txt").to_string_lossy(), "new\n").unwrap();
         assert!(!existed && diff.contains("+ new"), "{diff}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn temp_files_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".haikucode-"))
+            .collect()
+    }
+
+    /// write_file and edits used to truncate the file and write in place, so
+    /// a full disk or a power cut left it empty or half-written. They now
+    /// replace it with a complete, fsynced sibling — same mode, no leftovers.
+    #[test]
+    #[cfg(all(unix, not(target_os = "haiku")))]
+    fn writes_replace_the_file_whole_and_keep_its_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("haikucode-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "old\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = std::fs::metadata(&f).unwrap().ino();
+        assert!(write_file(&f.to_string_lossy(), "new\n").starts_with("OK wrote"));
+        let meta = std::fs::metadata(&f).unwrap();
+        assert_ne!(meta.ino(), before, "a new file was renamed into place");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640, "mode kept");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new\n");
+        assert!(apply_write(&f.to_string_lossy(), "edited\n").starts_with("OK edited"));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "edited\n");
+        // A brand-new file, parents created.
+        let fresh = dir.join("sub/new.txt");
+        assert!(write_file(&fresh.to_string_lossy(), "x").starts_with("OK"));
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "x");
+        assert!(temp_files_in(&dir).is_empty() && temp_files_in(&dir.join("sub")).is_empty(), "no temp left behind");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A rename would give one name a new file and leave the other link on
+    /// the old one, so hard-linked files are rewritten in place.
+    #[test]
+    #[cfg(unix)]
+    fn writes_keep_hard_links_together() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("haikucode-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "old\n").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        assert!(apply_write(&a.to_string_lossy(), "new\n").starts_with("OK"));
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "new\n", "the other link sees the edit");
+        assert_eq!(std::fs::metadata(&a).unwrap().ino(), std::fs::metadata(&b).unwrap().ino());
+        assert_eq!(plan_write(&std::fs::symlink_metadata(&a), "a", "edit"), Ok(WritePlan::InPlace));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn writes_refuse_fifos_and_fall_back_in_place_in_a_read_only_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("haikucode-wfifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        mkfifo(&fifo);
+        let fp = fifo.to_string_lossy().into_owned();
+        let r = within(move || write_file(&fp, "x"));
+        assert!(r.contains("is a FIFO"), "{r}");
+        use std::os::unix::fs::FileTypeExt;
+        assert!(std::fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(), "the FIFO is left alone");
+        // A writable file in a folder that takes no new files: written in place,
+        // as before, rather than failing on the temp file.
+        let ro = dir.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        let f = ro.join("a.txt");
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = write_file(&f.to_string_lossy(), "new");
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.starts_with("OK"), "{r}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
         std::fs::remove_dir_all(&dir).ok();
     }
 
