@@ -360,7 +360,7 @@ mod tests {
     }
 
     use super::*;
-    use startup::{collect_context, format_history, parse_history, CONTEXT_FILE_CAP, CONTEXT_TOTAL_CAP};
+    use startup::{append_history, collect_context, format_history, parse_history, CONTEXT_FILE_CAP, CONTEXT_TOTAL_CAP};
     use std::fs;
 
     #[test]
@@ -376,6 +376,22 @@ mod tests {
         assert_eq!(parse_history(&text), entries);
         // The old format (no marker) is one entry per line, read verbatim.
         assert_eq!(parse_history("old \\n entry\nsecond"), vec!["old \\n entry", "second"]);
+    }
+
+    /// Two instances that both loaded the same history each add their own
+    /// prompts; neither's are lost (each used to write back its whole list).
+    #[test]
+    fn two_sessions_both_keep_their_prompts() {
+        let dir = scratch("history_merge");
+        let path = dir.join("history");
+        append_history(&path, &["shared".to_string()]).unwrap();
+        append_history(&path, &["from a".to_string()]).unwrap();
+        append_history(&path, &["from b".to_string()]).unwrap();
+        append_history(&path, &[]).unwrap();
+        let back = parse_history(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(back, ["shared", "from a", "from b"]);
+        assert!(!dir.join("history.lock").exists(), "the lock is released");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
