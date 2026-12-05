@@ -551,3 +551,23 @@ fn picker_shows_what_was_typed() {
     assert!(screen.contains("filter: kim"), "{screen}");
     assert!(!screen.contains("gpt-4o"), "{screen}");
 }
+
+/// A typo in the max-tool-calls row used to parse as 0, which silently meant
+/// "auto"; it's refused now and the limit kept, like the context-window row.
+#[test]
+fn the_max_tool_calls_row_refuses_a_typo() {
+    use crate::ui::settings::max_tool_calls_setting;
+    use std::num::NonZeroU32;
+    assert_eq!(max_tool_calls_setting("auto"), Some(None));
+    assert_eq!(max_tool_calls_setting(" 0 "), Some(None));
+    assert_eq!(max_tool_calls_setting("1_000"), Some(NonZeroU32::new(1000)));
+    assert_eq!(max_tool_calls_setting("40x"), None);
+    assert_eq!(max_tool_calls_setting("-3"), None);
+    let mut app = App::new(test_ui_config(), Vec::new());
+    let (h, rx) = test_handles();
+    app.commit_setting(10, "25".into(), &h);
+    assert_eq!(app.settings.max_steps(), 25);
+    app.commit_setting(10, "2O".into(), &h);
+    assert_eq!(app.settings.max_steps(), 25, "kept");
+    assert_eq!(rx.try_iter().count(), 1, "only the valid entry reached the worker");
+}

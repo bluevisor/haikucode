@@ -24,7 +24,8 @@ pub enum ConfigPatch {
     Permission(PermMode),
     AutoCommit(bool),
     ContextWindow(u32),
-    MaxToolCalls(u32),
+    /// None is auto.
+    MaxToolCalls(Option<std::num::NonZeroU32>),
     /// One provider's sign-in method, active or not (the `/provider` wizard
     /// sets it before switching).
     ProviderAuth { provider: String, mode: String },

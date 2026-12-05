@@ -155,7 +155,7 @@ impl Config {
             }
         }
         if let Some(n) = v.get("max_tool_calls").and_then(|x| x.as_u64()) {
-            cfg.max_tool_calls = n as u32;
+            cfg.max_tool_calls = std::num::NonZeroU32::new(n.min(u32::MAX as u64) as u32);
         }
         if let Some(t) = v.get("temperature").and_then(|x| x.as_f64()) {
             cfg.temperature = Some(t);
@@ -442,8 +442,8 @@ impl Config {
         if !on_disk.auth_modes.is_empty() {
             json["auth_modes"] = serde_json::to_value(&on_disk.auth_modes).unwrap_or_default();
         }
-        if on_disk.max_tool_calls != default_max_tool_calls() {
-            json["max_tool_calls"] = serde_json::json!(on_disk.max_tool_calls);
+        if let Some(n) = on_disk.max_tool_calls {
+            json["max_tool_calls"] = serde_json::json!(n.get());
         }
         if let Some(t) = on_disk.temperature {
             json["temperature"] = serde_json::json!(t);

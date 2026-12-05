@@ -1,6 +1,6 @@
 //! Sub-agents for the `task` tool.
 
-use super::{UiEvent, Worker, AUTO_STEPS};
+use super::{UiEvent, Worker};
 use crate::api::Message;
 
 impl Worker {
@@ -12,11 +12,7 @@ impl Worker {
     pub(super) fn run_subagent(&mut self, task: &str) -> String {
         // Build a tool schema for the sub-agent: built-ins minus task/ask_user + MCP.
         let sub_tools = crate::api::tools_spec_subagent(self.mcp.tools());
-        let sub_max = if self.cfg.max_tool_calls == 0 {
-            AUTO_STEPS
-        } else {
-            self.cfg.max_tool_calls as usize
-        };
+        let sub_max = self.cfg.max_steps();
         // Swap in a fresh context; restore the parent's afterward.
         let saved_msgs = std::mem::replace(
             &mut self.messages,

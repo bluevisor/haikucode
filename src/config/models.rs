@@ -4,6 +4,12 @@
 use super::*;
 
 impl Config {
+    /// Tool-call rounds a turn (or a sub-agent's task) may take: the
+    /// configured limit, else `AUTO_STEPS`.
+    pub fn max_steps(&self) -> usize {
+        self.max_tool_calls.map_or(AUTO_STEPS, |n| n.get() as usize)
+    }
+
     /// The temperature to request, if any: the configured one, else 0.2 for
     /// DeepSeek (whose docs want a low one for code, and what haikucode always
     /// sent), else none at all. Forcing a low temperature on reasoning models

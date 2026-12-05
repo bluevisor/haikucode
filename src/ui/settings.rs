@@ -1,5 +1,19 @@
 use super::*;
 
+/// The `/config` max-tool-calls entry: "auto" (or blank, or 0) is no limit
+/// of the user's own, a positive number of rounds is one; anything else is
+/// refused (`None`) rather than read as auto.
+pub(super) fn max_tool_calls_setting(s: &str) -> Option<Option<std::num::NonZeroU32>> {
+    let s = s.trim().replace(['_', ','], "");
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Some(None);
+    }
+    if !s.chars().all(|c| c.is_ascii_digit()) || s.parse::<u32>().is_err() {
+        return None;
+    }
+    Some(std::num::NonZeroU32::new(helpers::parse_max_tool_calls(&s)))
+}
+
 impl App {
     pub(super) fn preview_theme(&mut self, idx: usize, prev: String) {
         self.set_palette(palette_by_name(THEMES[idx]));
@@ -110,7 +124,7 @@ impl App {
                 Config::persist_theme(THEMES[i]);
             }
             9 => self.mode = edit_with(self.ctx_limit.to_string()),
-            10 => self.mode = edit_with(setting_max_tool_calls(self.settings.max_tool_calls)),
+            10 => self.mode = edit_with(setting_max_tool_calls(self.settings.max_tool_calls.map_or(0, |n| n.get()))),
             // A pick-list, USD first. The currency belongs to the active
             // provider's price list: cycling it relabels the cost, it doesn't
             // convert, and it patches that provider's list (not a global one).
@@ -167,9 +181,13 @@ impl App {
                 let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::ContextWindow(v)));
             }
             10 => {
-                let v = helpers::parse_max_tool_calls(&val);
-                self.settings.max_tool_calls = v;
-                let _ = h.cmd_tx.send(WorkerCmd::Patch(ConfigPatch::MaxToolCalls(v)));
+                // A typo used to parse as 0, which silently meant "auto".
+                let Some(v) = max_tool_calls_setting(&val) else {
+                    let kept = setting_max_tool_calls(self.settings.max_tool_calls.map_or(0, |n| n.get()));
+                    self.push(Kind::ErrorK, format!("max tool calls must be a number of rounds or auto; kept {kept}"));
+                    return;
+                };
+                self.patch(ConfigPatch::MaxToolCalls(v), h);
             }
             _ => {}
         }
@@ -460,7 +478,7 @@ impl App {
             7 => if s.auto_commit { "on".into() } else { "off".into() },
             8 => self.palette.name.to_string(),
             9 => self.ctx_limit.to_string(), // the window in effect (pinned, detected or table)
-            10 => setting_max_tool_calls(s.max_tool_calls),
+            10 => setting_max_tool_calls(s.max_tool_calls.map_or(0, |n| n.get())),
             11 => {
                 // Cycled off USD while the active provider still runs the
                 // built-in (USD-quoted) list: the prices are relabeled, not

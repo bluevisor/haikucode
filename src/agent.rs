@@ -13,9 +13,6 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-/// Fallback limit used when max_tool_calls is 0 ("auto"). High enough to let
-/// the model converge naturally; low enough to catch runaway loops.
-const AUTO_STEPS: usize = 500;
 const SESSION_START_TAG: &str = "SessionStart hook context:";
 
 /// Permission modes (cycled with Shift+Tab in the UI).

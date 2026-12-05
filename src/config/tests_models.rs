@@ -27,13 +27,15 @@ fn patches_map_to_fields() {
     c.apply_patch(&ConfigPatch::Permission(PermMode::Plan));
     c.apply_patch(&ConfigPatch::AutoCommit(false));
     c.apply_patch(&ConfigPatch::ContextWindow(64000));
-    c.apply_patch(&ConfigPatch::MaxToolCalls(42));
+    c.apply_patch(&ConfigPatch::MaxToolCalls(std::num::NonZeroU32::new(42)));
     assert_eq!(c.reasoning, "high");
     assert_eq!(c.permission, PermMode::Plan);
     assert!(!c.auto_commit);
     // A window set from the panel belongs to the model it's set on.
     assert_eq!(c.model_context_window(), Some(64000));
-    assert_eq!(c.max_tool_calls, 42);
+    assert_eq!(c.max_steps(), 42);
+    c.apply_patch(&ConfigPatch::MaxToolCalls(None));
+    assert_eq!(c.max_steps(), AUTO_STEPS);
     // A key set through the panel always counts as a disk key.
     c.key_from_env = true;
     c.apply_patch(&ConfigPatch::ApiKey("sk-x".into()));

@@ -172,9 +172,10 @@ pub struct Config {
     /// switched.
     #[serde(default)]
     pub permission: PermMode,
-    /// Max tool-call rounds per turn. 0 means "auto" (an internal safe limit).
-    #[serde(default = "default_max_tool_calls")]
-    pub max_tool_calls: u32,
+    /// Max tool-call rounds per turn; unset is "auto" (`AUTO_STEPS`). Read
+    /// it through `max_steps`. 0 in config.json also means auto.
+    #[serde(default)]
+    pub max_tool_calls: Option<std::num::NonZeroU32>,
     /// Sampling temperature. Unset, haikucode sends none and the model's own
     /// recommended sampling applies (see `temperature()`).
     #[serde(default)]
@@ -308,9 +309,9 @@ fn default_true() -> bool {
     true
 }
 
-fn default_max_tool_calls() -> u32 {
-    0 // "auto" — see AUTO_STEPS in agent.rs
-}
+/// The tool-round limit when `max_tool_calls` is auto. High enough to let
+/// the model converge naturally; low enough to catch runaway loops.
+pub const AUTO_STEPS: usize = 500;
 
 fn default_theme() -> String {
     "HaikuOS".to_string()
@@ -496,7 +497,7 @@ impl Default for Config {
             statusline: Vec::new(),
             update_check: true,
             permission: PermMode::Ask,
-            max_tool_calls: default_max_tool_calls(),
+            max_tool_calls: None,
             temperature: None,
             reasoning: Reasoning::Auto,
             apis: BTreeMap::new(),
