@@ -1,10 +1,10 @@
 //! Currency handling for the status line's two money readouts.
 //!
 //! The session cost and the account balance come from unrelated sources and can
-//! be denominated differently. `price_in`/`price_out` are the active provider's
-//! price list (per provider, see `config::PRICES` and the `prices` map) and are
-//! quoted in `price_currency` (USD by default, matching the built-in
-//! DeepSeek numbers), while the balance is whatever the provider says the
+//! be denominated differently. The cost is priced from
+//! `Config::effective_price_list()` (the user's `prices` entry, else the
+//! provider table's built-in list, with any `models` override on top), quoted
+//! in its `price_currency` (USD by default, matching the built-in lists), while the balance is whatever the provider says the
 //! account is billed in — DeepSeek answers CNY for China-region accounts
 //! (`balance_infos: [{currency: CNY, …}, {currency: USD, total_balance: 0}]`)
 //! and USD elsewhere. Printing `$0.03` next to `¥135.70` invites a comparison
