@@ -23,7 +23,7 @@ jobs:
   # Static musl builds via `cross`: they run on any distro and glibc, from a
   # Pi Zero W (ARMv6) to a Jetson or an x86_64 server.
   linux:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux-x64]
     strategy:
       fail-fast: false
       matrix:
@@ -40,12 +40,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
       - name: Install cross
-        run: cargo install cross --locked
+        run: command -v cross || cargo install cross --locked
       - name: Build (release)
         env:
           HAIKUCODE_ASSET: ${{ matrix.asset }}
@@ -63,7 +61,7 @@ jobs:
           tar -C "target/${TARGET}/release" -czf "$NAME" haikucode
           gh release upload "$TAG" "$NAME" --clobber
 
-  # Apple Silicon on GitHub's macOS runner; x86_64 natively on the self-hosted
+  # Apple Silicon on the self-hosted MacBook Pro; x86_64 natively on the self-hosted
   # Intel Mac Pro, so the Intel binary is built and run on real Intel hardware.
   macos:
     runs-on: ${{ matrix.runner }}
@@ -73,7 +71,7 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             asset: macos-arm64
-            runner: macos-latest
+            runner: [self-hosted, apple-silicon]
           - target: x86_64-apple-darwin
             asset: macos-x86_64
             runner: [self-hosted, intel-mac]
@@ -81,12 +79,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
+      # Not dtolnay/rust-toolchain: it changes the Rust default of the whole machine.
+      - name: Target
+        run: rustup target add "${{ matrix.target }}" --toolchain stable
       - name: Build (release)
         env:
           HAIKUCODE_ASSET: ${{ matrix.asset }}
